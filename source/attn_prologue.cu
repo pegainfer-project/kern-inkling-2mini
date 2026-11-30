@@ -783,6 +783,103 @@ extern "C" __global__ void __launch_bounds__(256) kern_spec_swa_commit_all(
   }
 }
 
+// Tree-aware SWA commit: gathers accepted_slots[seq, j] from verify_swa_k/v -> positions[seq*8 + j].
+// Grid: [seqs, 40, 1], Block: [256, 1, 1]
+extern "C" __global__ void __launch_bounds__(256) kern_spec_swa_commit_all_tree(
+    const uint8_t* __restrict__ verify_swa_k,
+    const uint8_t* __restrict__ verify_swa_v,
+    const int64_t* __restrict__ positions,
+    const int* __restrict__ lines,
+    const int* __restrict__ accepted,
+    const int* __restrict__ accepted_slots,
+    const int* __restrict__ valid,
+    void* __restrict__ seq_state,
+    int max_seqs) {
+  const int seq = blockIdx.x;
+  const int swa_idx = blockIdx.y;
+  const int h = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+
+  const int line = lines[seq];
+  int nacc = accepted[seq];
+  const int vflag = valid[seq << 3];
+  if (line <= 0 || nacc <= 0 || vflag == 0) return;
+  if (nacc > 8) nacc = 8;
+
+  char* visit_base = static_cast<char*>(seq_state)
+      + (int64_t)line * kSeqStateBytes
+      + kSwaTargetOffset
+      + (int64_t)swa_idx * kSwaVisitBytes
+      + (int64_t)h * kSwaHeadRingBytes
+      + lane * 4;
+  const int64_t slice_base = (int64_t)swa_idx * max_seqs * 8 * (kKvHeads * kHeadDim);
+
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+
+  for (int j = 0; j < nacc; ++j) {
+    const int dst_row = (seq << 3) + j;
+    const int64_t pos = positions[dst_row];
+    if (pos < 0) continue;
+    const int src_slot = accepted_slots[dst_row];
+    const int src_row = (seq << 3) + src_slot;
+    const int ring_pos = static_cast<int>(pos & 1023LL);
+    const int64_t src_off = slice_base + (int64_t)src_row * (kKvHeads * kHeadDim) + h * kHeadDim + lane * 4;
+    const int64_t dst_off = (int64_t)ring_pos * kHeadDim;
+    *reinterpret_cast<uint32_t*>(visit_base + dst_off) =
+        *reinterpret_cast<const uint32_t*>(verify_swa_k + src_off);
+    *reinterpret_cast<uint32_t*>(visit_base + kSwaHalfVisitBytes + dst_off) =
+        *reinterpret_cast<const uint32_t*>(verify_swa_v + src_off);
+  }
+}
+
+// Tree-aware Full KV compaction across all 8 target full-attention layers.
+// Since accepted_slots[seq, j] is strictly increasing (slot >= j), forward copy is race-free in-place.
+// Chain mode has slot == j for all j -> 100% no-op.
+// Grid: [seqs, 8, 1], Block: [256, 1, 1]
+extern "C" __global__ void __launch_bounds__(256) kern_spec_full_kv_commit_all(
+    const int64_t* __restrict__ positions,
+    const int* __restrict__ pages,
+    const int* __restrict__ accepted,
+    const int* __restrict__ accepted_slots,
+    const int* __restrict__ valid,
+    void* __restrict__ kv_state,
+    int page_columns) {
+  const int seq = blockIdx.x;
+  const int full_idx = blockIdx.y;
+  const int h = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+
+  int nacc = accepted[seq];
+  if (nacc <= 1 || valid[seq << 3] == 0) return;
+  if (nacc > 8) nacc = 8;
+
+  const int64_t layer_off = (int64_t)full_idx * (2LL * kKvHalfPageBytes)
+      + (int64_t)h * kKvHeadPageBytes
+      + lane * 4;
+  char* kv_base = static_cast<char*>(kv_state) + layer_off;
+
+  for (int j = 0; j < nacc; ++j) {
+    const int dst_row = (seq << 3) + j;
+    const int src_slot = accepted_slots[dst_row];
+    if (src_slot == j) continue;
+    const int64_t src_pos = positions[(seq << 3) + src_slot];
+    const int64_t dst_pos = positions[dst_row];
+    if (src_pos < 0 || dst_pos < 0) continue;
+    const int64_t sp_idx = src_pos >> 6;
+    const int64_t dp_idx = dst_pos >> 6;
+    if (sp_idx >= page_columns || dp_idx >= page_columns) continue;
+    const int src_page = pages[(int64_t)seq * page_columns + sp_idx];
+    const int dst_page = pages[(int64_t)seq * page_columns + dp_idx];
+    if (src_page < 0 || dst_page < 0) continue;
+    char* k_src = kv_base + (int64_t)src_page * kKvPageBytes + (int64_t)(src_pos & 63LL) * kHeadDim;
+    char* k_dst = kv_base + (int64_t)dst_page * kKvPageBytes + (int64_t)(dst_pos & 63LL) * kHeadDim;
+    *reinterpret_cast<uint32_t*>(k_dst) = *reinterpret_cast<const uint32_t*>(k_src);
+    *reinterpret_cast<uint32_t*>(k_dst + kKvHalfPageBytes) =
+        *reinterpret_cast<const uint32_t*>(k_src + kKvHalfPageBytes);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 4. Standalone Gate + Sink Kernel (optional fallback for MODE_OUT_LSE)
 // Grid: [tokens, 1, 1], Block: [768, 1, 1] (24 * 128 / 4 = 768)

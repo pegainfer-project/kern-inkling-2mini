@@ -265,23 +265,69 @@ def build_manifest(
     )
 
     # 5. Derive program
+    import os as _os
+    tree_mode = _os.environ.get("KERN_TREE_MODE", "off").strip().lower()
+    rej_mode = _os.environ.get("KERN_REJ_MODE", "off").strip().lower()
+    use_tree = tree_mode != "off"
+    use_bf12 = _os.environ.get("KERN_BF12", "0").strip().lower() in ("1", "true", "on", "yes")
+
     derive_calls: list[dict[str, Any]] = []
     loop_manifest.emit_derive_calls(buffers, ops, derive_calls)
     moe_manifest.emit_derive_calls(buffers, derive_calls)
     scales = attn_manifest.emit_load_calls(derive_calls, kv_scales, ops, buffers)
     derive_calls.extend(dspark_manifest.emit_derive_calls(m, layout))
+
+    # Fixed 12-bit Lossless BF16 packing in derive (KERN_BF12=1):
+    # Packs 56 attention projection matrices + w.unembed into (W_sm, W_e4, meta) at load time.
+    # Zero outlier tables: 0.02% escapes read exact BF16 from Prefill W -> 0-ULP bit-identical!
+    bf12_info: dict[str, dict[str, Any]] = {}
+    if use_bf12:
+        def _add_bf12(w_name: str, N: int, K: int) -> None:
+            tag = f"bf12.{w_name}"
+            buffers[f"{tag}.sm"] = {"dtype": "u8", "shape": [N, K], "kind": "carry"}
+            buffers[f"{tag}.e4"] = {"dtype": "u8", "shape": [N, K // 2], "kind": "carry"}
+            buffers[f"{tag}.meta"] = {"dtype": "u32", "shape": [4], "kind": "carry"}
+            derive_calls.extend([
+                {"label": f"derive.{tag}.base", "op": "bf12_find_base", "args": [_b(w_name), _b(f"{tag}.meta"), _i32(N), _i32(K)]},
+                {"label": f"derive.{tag}.pack", "op": "bf12_pack", "args": [_b(w_name), _b(f"{tag}.meta"), _b(f"{tag}.sm"), _b(f"{tag}.e4"), _i32(N), _i32(K)]},
+            ])
+            bf12_info[w_name] = {"tag": tag, "N": N, "K": K}
+
+        for p in range(24):
+            pfx = f"model.llm.layers.{p}"
+            if p in loop_manifest.FULL_LAYERS:
+                _add_bf12(f"{pfx}.attn.wqrgs.weight", 6552, H)
+                _add_bf12(f"{pfx}.attn.wk_dv.weight", 1024, H)
+                _add_bf12(f"{pfx}.attn.wv_dv.weight", 1024, H)
+            else:
+                _add_bf12(f"{pfx}.attn.wqrgskv.weight", 8600, H)
+            _add_bf12(f"{pfx}.attn.wo_ud.weight", H, 3072)
+
+        _add_bf12("w.unembed", VOCAB, H)
+
     m["programs"]["derive"] = {"derive": True, "calls": derive_calls}
 
+    def _bf12_slice_args(w_name: str, row_off: int, K: int) -> list[dict[str, Any]]:
+        tag = bf12_info[w_name]["tag"]
+        return [
+            _b(w_name, row_off * K * 2),
+            _b(f"{tag}.sm", row_off * K),
+            _b(f"{tag}.e4", row_off * (K // 2)),
+            _b(f"{tag}.meta"),
+        ]
+
     # 6. Shared 48-visit target body builder
+
     def build_target_body(mode: str) -> list[dict[str, Any]]:
         m1_mode = "decode" if mode == "decode_batch" else mode
         t_var = "seqs" if mode == "decode_batch" else "tokens"
         tau_op = "attn_log_tau_decode" if mode == "decode_batch" else "attn_log_tau"
+        tau_pos_buf = "d.tree_pos" if (mode == "round" and use_tree) else "positions"
         calls: list[dict[str, Any]] = [
             {
                 "label": "attn.log_tau",
                 "op": tau_op,
-                "args": [_b("positions"), _b("attn.tau"), {"var": t_var}],
+                "args": [_b(tau_pos_buf), _b("attn.tau"), {"var": t_var}],
             }
         ]
         calls.extend(
@@ -362,13 +408,22 @@ def build_manifest(
                 k_in, v_in, kv_stride = _b("attn.k"), _b("attn.v"), 1024
             elif pass_idx == 0 and not is_full:
                 # All 6 projections share x_q -> single [8600, H] GEMM into attn.qrgskv.
-                calls.append(
-                    {
-                        "label": f"v{v}.qrgskv_proj",
-                        "op": "m3_gemm_bf16",
-                        "args": [x_q, _b(w_qrgs_name), _b("attn.qrgskv"), {"var": t_var}, _i32(8600), _i32(H)],
-                    }
-                )
+                if use_bf12:
+                    calls.append(
+                        {
+                            "label": f"v{v}.qrgskv_proj",
+                            "op": "m3_gemm_bf12",
+                            "args": [x_q, *_bf12_slice_args(w_qrgs_name, 0, H), _b("attn.qrgskv"), {"var": t_var}, _i32(8600), _i32(H)],
+                        }
+                    )
+                else:
+                    calls.append(
+                        {
+                            "label": f"v{v}.qrgskv_proj",
+                            "op": "m3_gemm_bf16",
+                            "args": [x_q, _b(w_qrgs_name), _b("attn.qrgskv"), {"var": t_var}, _i32(8600), _i32(H)],
+                        }
+                    )
                 q_in = _b("attn.qrgskv", 0)
                 r_in = _b("attn.qrgskv", 3072 * 2)
                 gate_in = _b("attn.qrgskv", 3456 * 2)
@@ -378,24 +433,46 @@ def build_manifest(
                 v_in = _b("attn.qrgskv", 7576 * 2)
                 kv_stride = 8600
             else:
-                calls.extend(
-                    [
-                        {
-                            "label": f"v{v}.qrgs_proj",
-                            "op": "m3_gemm_bf16",
-                            "args": [x_q, _b(w_qrgs_name, 0), _b("attn.qrgskv"), {"var": t_var}, _i32(6552), _i32(H)],
-                        },
-                        {
-                            "label": f"v{v}.kv_proj",
-                            "op": "m3_gemm_bf16_pair",
-                            "args": [
-                                x_k, w_k, _b("attn.k"),
-                                x_v, w_v, _b("attn.v"),
-                                {"var": t_var}, _i32(1024), _i32(H),
-                            ],
-                        },
-                    ]
-                )
+                if use_bf12:
+                    k_bf12 = _bf12_slice_args(f"{pfx}.attn.wk_dv.weight", 0, H) if is_full else _bf12_slice_args(w_qrgs_name, 6552, H)
+                    v_bf12 = _bf12_slice_args(f"{pfx}.attn.wv_dv.weight", 0, H) if is_full else _bf12_slice_args(w_qrgs_name, 7576, H)
+                    calls.extend(
+                        [
+                            {
+                                "label": f"v{v}.qrgs_proj",
+                                "op": "m3_gemm_bf12",
+                                "args": [x_q, *_bf12_slice_args(w_qrgs_name, 0, H), _b("attn.qrgskv"), {"var": t_var}, _i32(6552), _i32(H)],
+                            },
+                            {
+                                "label": f"v{v}.kv_proj",
+                                "op": "m3_gemm_bf12_pair",
+                                "args": [
+                                    x_k, *k_bf12, _b("attn.k"),
+                                    x_v, *v_bf12, _b("attn.v"),
+                                    {"var": t_var}, _i32(1024), _i32(H),
+                                ],
+                            },
+                        ]
+                    )
+                else:
+                    calls.extend(
+                        [
+                            {
+                                "label": f"v{v}.qrgs_proj",
+                                "op": "m3_gemm_bf16",
+                                "args": [x_q, _b(w_qrgs_name, 0), _b("attn.qrgskv"), {"var": t_var}, _i32(6552), _i32(H)],
+                            },
+                            {
+                                "label": f"v{v}.kv_proj",
+                                "op": "m3_gemm_bf16_pair",
+                                "args": [
+                                    x_k, w_k, _b("attn.k"),
+                                    x_v, w_v, _b("attn.v"),
+                                    {"var": t_var}, _i32(1024), _i32(H),
+                                ],
+                            },
+                        ]
+                    )
                 q_in = _b("attn.qrgskv", 0)
                 r_in = _b("attn.qrgskv", 3072 * 2)
                 gate_in = _b("attn.qrgskv", 3456 * 2)
@@ -403,6 +480,8 @@ def build_manifest(
                 stride_q = stride_r = stride_gate = stride_sink = 6552
                 k_in, v_in, kv_stride = _b("attn.k"), _b("attn.v"), 1024
 
+            sconv_pos_buf = "d.tree_pos" if (mode == "round" and use_tree) else "positions"
+            sconv_tp_buf = "d.tree_parent" if (mode == "round" and use_tree) else None
             attn_manifest.emit_sconv_kv(
                 calls,
                 mode,
@@ -417,6 +496,8 @@ def build_manifest(
                 stride_k=kv_stride,
                 stride_v=kv_stride,
                 max_seqs=max_seqs,
+                positions_buf=sconv_pos_buf,
+                tree_parent_buf=sconv_tp_buf,
             )
 
             ks_v, vs_v = scales[v]
@@ -439,15 +520,26 @@ def build_manifest(
                 stride_gate=stride_gate,
                 stride_sink=stride_sink,
                 max_seqs=max_seqs,
+                tree_depth_buf="d.tree_depth" if (mode == "round" and use_tree) else None,
+                tree_mask_buf="d.tree_mask" if (mode == "round" and use_tree) else None,
             )
 
-            calls.append(
-                {
-                    "label": f"v{v}.o_proj",
-                    "op": "m3_gemm_bf16",
-                    "args": [_b("attn.out"), _b(f"{pfx}.attn.wo_ud.weight"), _b("attn.proj"), {"var": t_var}, _i32(H), _i32(3072)],
-                }
-            )
+            if use_bf12 and mode != "prefill":
+                calls.append(
+                    {
+                        "label": f"v{v}.o_proj",
+                        "op": "m3_gemm_bf12",
+                        "args": [_b("attn.out"), *_bf12_slice_args(f"{pfx}.attn.wo_ud.weight", 0, 3072), _b("attn.proj"), {"var": t_var}, _i32(H), _i32(3072)],
+                    }
+                )
+            else:
+                calls.append(
+                    {
+                        "label": f"v{v}.o_proj",
+                        "op": "m3_gemm_bf16",
+                        "args": [_b("attn.out"), _b(f"{pfx}.attn.wo_ud.weight"), _b("attn.proj"), {"var": t_var}, _i32(H), _i32(3072)],
+                    }
+                )
             attn_manifest.emit_sconv_attn(
                 calls,
                 mode,
@@ -456,6 +548,8 @@ def build_manifest(
                 _b("attn.proj"),
                 _b("attn_out"),
                 max_seqs=max_seqs,
+                positions_buf=sconv_pos_buf,
+                tree_parent_buf=sconv_tp_buf,
             )
 
             calls.extend(pre_mlp)
@@ -479,6 +573,8 @@ def build_manifest(
                 _b("attn_out"),
                 _b("partial"),
                 max_seqs=max_seqs,
+                positions_buf=sconv_pos_buf,
+                tree_parent_buf=sconv_tp_buf,
             )
             if v == 5:
                 calls.append(post_mlp[-1])
@@ -561,20 +657,35 @@ def build_manifest(
             },
             {
                 "label": "verify.unembed",
+                "op": "unembed_bf12_f32",
+                "args": [
+                    _b("final_h"), _b("w.unembed"),
+                    _b("bf12.w.unembed.sm"), _b("bf12.w.unembed.e4"), _b("bf12.w.unembed.meta"),
+                    _b("d.verify_logits"), {"var": "tokens"}, _i32(VOCAB), _i32(H),
+                ],
+            } if use_bf12 else {
+                "label": "verify.unembed",
                 "op": "unembed_f32",
                 "args": [_b("final_h"), _b("w.unembed"), _b("d.verify_logits"), {"var": "tokens"}, _i32(VOCAB), _i32(H)],
             },
         ]
     )
     commit_calls: list[dict[str, Any]] = []
-    attn_manifest.emit_sconv_spec_commit(commit_calls, accepted_buf="accepted")
-    attn_manifest.emit_swa_spec_commit(commit_calls, accepted_buf="accepted")
+    if use_tree:
+        attn_manifest.emit_sconv_spec_commit(commit_calls, accepted_buf="accepted", accepted_slots_buf="d.accepted_slots")
+        attn_manifest.emit_swa_spec_commit(commit_calls, accepted_buf="accepted", accepted_slots_buf="d.accepted_slots")
+        attn_manifest.emit_full_kv_spec_commit(commit_calls, accepted_buf="accepted", accepted_slots_buf="d.accepted_slots")
+    else:
+        attn_manifest.emit_sconv_spec_commit(commit_calls, accepted_buf="accepted")
+        attn_manifest.emit_swa_spec_commit(commit_calls, accepted_buf="accepted")
     m["programs"]["round"] = dspark_manifest.emit_round_program(
         m,
         layout,
         verify_calls,
         target_commit_calls=commit_calls,
         taps_buf="aux_hidden",
+        tree_mode=tree_mode,
+        rej_mode=rej_mode,
     )
 
     return attn_manifest.prune_unused(m)

@@ -974,6 +974,256 @@ def verify_softcap_sample_op(
     }
 
 
+def verify_softcap_tree_reject_sample_op(
+    vocab_padded: int,
+    vocab_unpadded: int,
+    softcap: float,
+    seqs_max: int,
+    metadata: dict,
+    target: dict,
+    axis_var: str = "tokens",
+) -> dict:
+    """Fused FP32 softcap+mask+argmax+guarded-FlashInfer + Top-16 lossless tree rejection sampling."""
+    ctas, chunk, groups, radix_smem = sampling_radix(vocab_padded, metadata, target)
+    chain, commit_mod = "spec_sampling", "spec_state_commit"
+    sizes = metadata["sizes"]
+    groups = min(groups, seqs_max)
+
+    def launch(mod, entry, params, block, grid, args, smem=None, pdl=False):
+        s = {
+            "entry": entry,
+            "params": params,
+            "block": [block, 1, 1],
+            "grid": grid,
+            "args": args,
+            "module": mod,
+        }
+        if smem is not None:
+            s["shared_mem"] = smem
+        if pdl:
+            s["pdl"] = True
+        return s
+
+    p = lambda idx: {"param": idx}
+    scr = lambda n: {"scratch": n}
+    i32 = lambda v: {"i32": v}
+    f32 = lambda v: {"f32": v}
+
+    S = axis_var
+    (
+        logits,
+        seq_lens,
+        temperature,
+        top_k,
+        top_p,
+        min_p,
+        seed,
+        verify_ids,
+        tree_parent,
+        tree_q_ids,
+        tree_q_probs,
+        verify_tokens,
+        accepted,
+        accepted_slots,
+        tokens_n,
+    ) = (p(i) for i in range(15))
+    probs = scr("probs")
+
+    return {
+        "params": [
+            "in buffer<f32>",
+            "in buffer<i32>",
+            "in buffer<f32>",
+            "in buffer<i32>",
+            "in buffer<f32>",
+            "in buffer<f32>",
+            "in buffer<i64>",
+            "in buffer<i64>",
+            "in buffer<i32>",
+            "in buffer<i32>",
+            "in buffer<f32>",
+            "out buffer<i64>",
+            "out buffer<i32>",
+            "out buffer<i32>",
+            "i32",
+        ],
+        "impl": {
+            "scratch": {
+                "greedy": {"dtype": "i64", "shape": [S]},
+                "max": {"dtype": "f32", "shape": [S, 64]},
+                "idx": {"dtype": "i32", "shape": [S, 64]},
+                "probs": {"dtype": "f32", "shape": [S, vocab_padded]},
+                "chain_temperature": {"dtype": "f32", "shape": [S]},
+                "chain_top_k": {"dtype": "i32", "shape": [S]},
+                "offset": {"dtype": "u64", "shape": [S]},
+                "states": {"dtype": "u32", "shape": [groups, sizes["state_words"]]},
+            },
+            "launches": [
+                launch(
+                    commit_mod,
+                    "kern_verify_softcap_argmax_prep_partial_f32",
+                    [
+                        "in buffer<f32>",
+                        "in buffer<f32>",
+                        "out buffer<f32>",
+                        "out buffer<f32>",
+                        "out buffer<i32>",
+                        "f32",
+                        "i32",
+                        "i32",
+                    ],
+                    256,
+                    [S, 64, 1],
+                    [
+                        logits,
+                        temperature,
+                        probs,
+                        scr("max"),
+                        scr("idx"),
+                        f32(softcap),
+                        i32(vocab_padded),
+                        i32(vocab_unpadded),
+                    ],
+                ),
+                launch(
+                    commit_mod,
+                    "kern_verify_argmax_final_and_prep",
+                    [
+                        "in buffer<f32>",
+                        "in buffer<i32>",
+                        "in buffer<f32>",
+                        "in buffer<i32>",
+                        "in buffer<i32>",
+                        "out buffer<i64>",
+                        "out buffer<f32>",
+                        "out buffer<i32>",
+                        "out buffer<u64>",
+                        "out buffer<u32>",
+                        "i32",
+                        "i32",
+                        "i32",
+                        "i32",
+                    ],
+                    64,
+                    [S, 1, 1],
+                    [
+                        scr("max"),
+                        scr("idx"),
+                        temperature,
+                        top_k,
+                        seq_lens,
+                        scr("greedy"),
+                        scr("chain_temperature"),
+                        scr("chain_top_k"),
+                        scr("offset"),
+                        scr("states"),
+                        tokens_n,
+                        i32(vocab_padded),
+                        i32(groups * sizes["state_words"]),
+                        i32(64),
+                    ],
+                    pdl=True,
+                ),
+                launch(
+                    chain,
+                    "kern_verify_online_softmax_f32",
+                    ["inout buffer<f32>", "inout buffer<f32>", "in buffer<f32>", "f32", "i32", "in buffer<f32>"],
+                    BLOCK_SAMPLING,
+                    [S, 1, 1],
+                    [probs, probs, scr("chain_temperature"), f32(1.0), i32(vocab_padded), temperature],
+                    sizes["softmax"],
+                ),
+                launch(
+                    chain,
+                    "kern_verify_radix_topk_f32",
+                    [
+                        "inout buffer<f32>",
+                        "inout buffer<f32>",
+                        "in buffer<i32>",
+                        "i32",
+                        "i32",
+                        "i32",
+                        "inout buffer<u32>",
+                        "i32",
+                        "i32",
+                        "in buffer<f32>",
+                    ],
+                    BLOCK_SAMPLING,
+                    [{"mul": [{"clamp": [S, 0, groups]}, ctas]}, 1, 1],
+                    [
+                        probs,
+                        probs,
+                        scr("chain_top_k"),
+                        i32(0),
+                        i32(vocab_padded),
+                        tokens_n,
+                        scr("states"),
+                        i32(chunk),
+                        i32(ctas),
+                        temperature,
+                    ],
+                    radix_smem,
+                ),
+                launch(
+                    chain,
+                    "kern_verify_topp_renorm_f32",
+                    ["inout buffer<f32>", "inout buffer<f32>", "in buffer<f32>", "f32", "i32", "in buffer<f32>"],
+                    BLOCK_SAMPLING,
+                    [S, 1, 1],
+                    [probs, probs, top_p, f32(0.0), i32(vocab_padded), temperature],
+                    sizes["topp"],
+                ),
+                launch(
+                    chain,
+                    "kern_verify_minp_renorm_f32",
+                    ["inout buffer<f32>", "in buffer<f32>", "i32", "in buffer<f32>"],
+                    BLOCK_SAMPLING,
+                    [S, 1, 1],
+                    [probs, min_p, i32(vocab_padded), temperature],
+                    sizes["topp"],
+                ),
+                launch(
+                    chain,
+                    "kern_verify_tree_reject_and_sample_f32",
+                    [
+                        "inout buffer<f32>",
+                        "in buffer<i64>",
+                        "in buffer<i32>",
+                        "in buffer<i32>",
+                        "in buffer<f32>",
+                        "in buffer<i64>",
+                        "in buffer<f32>",
+                        "in buffer<i64>",
+                        "in buffer<u64>",
+                        "i32",
+                        "out buffer<i64>",
+                        "out buffer<i32>",
+                        "out buffer<i32>",
+                    ],
+                    BLOCK_SAMPLING,
+                    ["seqs", 1, 1],
+                    [
+                        probs,
+                        verify_ids,
+                        tree_parent,
+                        tree_q_ids,
+                        tree_q_probs,
+                        scr("greedy"),
+                        temperature,
+                        seed,
+                        scr("offset"),
+                        i32(vocab_padded),
+                        verify_tokens,
+                        accepted,
+                        accepted_slots,
+                    ],
+                    sizes["minp"],
+                ),
+            ],
+        },
+    }
+
+
 # ---------------------------------------------------------------------------
 # Manifest registration & emitters
 # ---------------------------------------------------------------------------
@@ -1247,6 +1497,36 @@ def register_ops(
     buf("d.argmax_pidx", "i32", ["seqs", 220])
     buf("d.draft", "i64", ["seqs", DSPARK_NUM_SPEC])
     buf("d.verify_ids", "i64", ["tokens"])
+    buf("d.tree_parent", "i32", ["seqs", DSPARK_BLOCK_SIZE])
+    buf("d.tree_depth", "i32", ["seqs", DSPARK_BLOCK_SIZE])
+    buf("d.tree_mask", "i64", ["seqs"])
+    buf("d.tree_pos", "i64", ["tokens"])
+    buf("d.accepted_slots", "i32", ["seqs", DSPARK_BLOCK_SIZE])
+    buf("d.verify_raw_tokens", "i64", ["seqs", DSPARK_BLOCK_SIZE])
+    # Step 2 M=8 W=2 K=3 dynamic beam tree workspaces
+    buf("d.beam_state", "bf16", ["seqs", 2, DSPARK_MARKOV_RANK])
+    buf("d.beam_state_next", "bf16", ["seqs", 2, DSPARK_MARKOV_RANK])
+    buf("d.beam_in", "bf16", ["seqs", 2, 2 * DSPARK_MARKOV_RANK])
+    buf("d.beam_state_part", "f32", ["seqs", 2, 3 * DSPARK_MARKOV_RANK])
+    buf("d.beam_latent", "bf16", ["seqs", 2, DSPARK_MARKOV_RANK])
+    buf("d.beam_prev", "i64", ["seqs", 2])
+    buf("d.beam_cum_logp", "f32", ["seqs", 2])
+    buf("d.beam_cand_idx", "i32", ["seqs", 2])
+    buf("d.beam_topv", "f32", ["seqs", 2, 220, 3])
+    buf("d.beam_topi", "i32", ["seqs", 2, 220, 3])
+    buf("d.beam_lse_m", "f32", ["seqs", 2, 220])
+    buf("d.beam_lse_s", "f32", ["seqs", 2, 220])
+    buf("d.cand_tok", "i64", ["seqs", 40])
+    buf("d.cand_parent", "i32", ["seqs", 40])
+    buf("d.cand_depth", "i32", ["seqs", 40])
+    buf("d.cand_logp", "f32", ["seqs", 40])
+    # Top-16 truncated lossless tree rejection sampling workspaces
+    buf("d.cand_sib_rank", "i32", ["seqs", 40])
+    buf("d.cand_child_qslot", "i32", ["seqs", 40])
+    buf("d.beam_q_ids", "i32", ["seqs", 13, 16])
+    buf("d.beam_q_probs", "f32", ["seqs", 13, 16])
+    buf("d.tree_q_ids", "i32", ["seqs", DSPARK_BLOCK_SIZE, 16])
+    buf("d.tree_q_probs", "f32", ["seqs", DSPARK_BLOCK_SIZE, 16])
     for n, dt in (
         ("temperature", "f32"),
         ("top_k", "i32"),
@@ -1594,6 +1874,30 @@ def register_ops(
         },
     }
 
+    ops["dspark_markov_state_proj_f32_beam2"] = {
+        "params": _f32_gemm_params,
+        "impl": {
+            "launches": [
+                {
+                    "module": "spec_state_commit",
+                    "entry": "kern_dspark_gemm_m8_f32_sm120",
+                    "params": _f32_gemm_params,
+                    "grid": [192, 1, 1],
+                    "block": [256, 1, 1],
+                    "pdl": True,
+                    "args": _p6,
+                    "when": {"var": "seqs", "max": 4},
+                },
+                {
+                    "entry": "extern:cublas_bf16_tn_f32",
+                    "params": _f32_gemm_params,
+                    "args": _p6,
+                    "when": {"var": "seqs", "min": 5},
+                },
+            ]
+        },
+    }
+
     # Derive ops (no vars in grid/args)
     _cuda_op(
         ops,
@@ -1759,6 +2063,451 @@ def register_ops(
             "out buffer<i64>",
             "out buffer<i32>",
             "i32",
+        ],
+        ["seqs", 1, 1],
+        32,
+    )
+    _cuda_op(
+        ops,
+        "spec_sampling_tree",
+        "spec_state_commit",
+        "spec_sampling_tree",
+        [
+            "in buffer<f32>",
+            "in buffer<i32>",
+            "in buffer<f32>",
+            "in buffer<f32>",
+            "in buffer<i64>",
+            "in buffer<i32>",
+            "in buffer<i32>",
+            "out buffer<f32>",
+            "out buffer<i32>",
+            "out buffer<f32>",
+            "out buffer<f32>",
+            "out buffer<i64>",
+            "out buffer<i32>",
+            "i32",
+        ],
+        ["seqs", 1, 1],
+        32,
+    )
+    _cuda_op(
+        ops,
+        "compact_taps_tree",
+        "spec_state_commit",
+        "kern_compact_taps_tree",
+        ["inout buffer<bf16>", "in buffer<i32>", "in buffer<i32>", "i32"],
+        ["seqs", 1, 1],
+        256,
+    )
+    _cuda_op(
+        ops,
+        "init_chain_tree_meta",
+        "spec_round",
+        "kern_init_chain_tree_meta",
+        [
+            "in buffer<i64>",
+            "out buffer<i32>",
+            "out buffer<i32>",
+            "out buffer<i64>",
+            "out buffer<i64>",
+        ],
+        ["seqs", 1, 1],
+        8,
+    )
+    _cuda_op(
+        ops,
+        "spec_tree_match",
+        "spec_round",
+        "kern_spec_tree_match",
+        [
+            "in buffer<i64>",
+            "in buffer<i32>",
+            "in buffer<i64>",
+            "out buffer<i64>",
+            "out buffer<i32>",
+            "out buffer<i32>",
+        ],
+        ["seqs", 1, 1],
+        1,
+    )
+    _cuda_op(
+        ops,
+        "markov_beam_state_concat_w1",
+        "spec_markov_rows",
+        "kern_markov_beam_state_concat",
+        [
+            "out buffer<bf16>",
+            "in buffer<i64>",
+            "in buffer<i64>",
+            "in buffer<bf16>",
+            "out buffer<bf16>",
+            "out buffer<f32>",
+            "out buffer<i32>",
+            "i32",
+            "i32",
+        ],
+        ["seqs", 1, 1],
+        256,
+    )
+    _cuda_op(
+        ops,
+        "markov_beam_state_concat_w2",
+        "spec_markov_rows",
+        "kern_markov_beam_state_concat",
+        [
+            "in buffer<bf16>",
+            "in buffer<i64>",
+            "in buffer<i64>",
+            "in buffer<bf16>",
+            "out buffer<bf16>",
+            "in buffer<f32>",
+            "in buffer<i32>",
+            "i32",
+            "i32",
+        ],
+        ["seqs", 2, 1],
+        256,
+    )
+    for w_cur in (1, 2):
+        _cuda_op(
+            ops,
+            f"markov_beam_gate_add_w{w_cur}",
+            "spec_markov_rows",
+            "kern_markov_beam_gate_add",
+            [
+                "in buffer<f32>",
+                "in buffer<f32>",
+                "in buffer<bf16>",
+                "out buffer<bf16>",
+                "out buffer<bf16>",
+                "i32",
+                "i32",
+            ],
+            ["seqs", w_cur, 1],
+            256,
+        )
+    for op_name, cand_dir in (
+        ("markov_beam_fold_fp8_top3_step0", "out"),
+        ("markov_beam_fold_fp8_top3_step", "inout"),
+    ):
+        ops[op_name] = {
+            "params": [
+                "in buffer<bf16>",
+                "in buffer<fp8e4m3>",
+                "in buffer<f32>",
+                "in buffer<bf16>",
+                "in buffer<bf16>",
+                "out buffer<f32>",
+                "out buffer<i32>",
+                "out buffer<f32>",
+                "out buffer<f32>",
+                "in buffer<bf16>",
+                "inout buffer<bf16>",
+                "out buffer<i64>",
+                "inout buffer<f32>",
+                "inout buffer<i32>",
+                f"{cand_dir} buffer<i64>",
+                f"{cand_dir} buffer<i32>",
+                f"{cand_dir} buffer<i32>",
+                f"{cand_dir} buffer<f32>",
+                "i32",
+                "i32",
+                "i32",
+                "f32",
+                "i32",
+                "i32",
+                "i32",
+            ],
+            "impl": {
+                "launches": [
+                    {
+                        "module": "spec_markov_rows",
+                        "entry": "kern_markov_fold_fp8_top3_lse_partial",
+                        "params": [
+                            "in buffer<bf16>",
+                            "in buffer<fp8e4m3>",
+                            "in buffer<f32>",
+                            "in buffer<bf16>",
+                            "in buffer<bf16>",
+                            "out buffer<f32>",
+                            "out buffer<i32>",
+                            "out buffer<f32>",
+                            "out buffer<f32>",
+                            "i32",
+                            "i32",
+                            "i32",
+                            "f32",
+                            "i32",
+                            "i32",
+                            "i32",
+                        ],
+                        "grid": [220, 1, 1],
+                        "block": [256, 1, 1],
+                        "args": [
+                            {"param": 0},
+                            {"param": 1},
+                            {"param": 2},
+                            {"param": 3},
+                            {"param": 4},
+                            {"param": 5},
+                            {"param": 6},
+                            {"param": 7},
+                            {"param": 8},
+                            {"param": 18},
+                            {"param": 19},
+                            {"param": 20},
+                            {"param": 21},
+                            {"param": 22},
+                            {"param": 23},
+                            {"param": 24},
+                        ],
+                    },
+                    {
+                        "module": "spec_markov_rows",
+                        "entry": "kern_markov_beam_step_finalize",
+                        "params": [
+                            "in buffer<f32>",
+                            "in buffer<i32>",
+                            "in buffer<f32>",
+                            "in buffer<f32>",
+                            "in buffer<bf16>",
+                            "inout buffer<bf16>",
+                            "out buffer<i64>",
+                            "inout buffer<f32>",
+                            "inout buffer<i32>",
+                            f"{cand_dir} buffer<i64>",
+                            f"{cand_dir} buffer<i32>",
+                            f"{cand_dir} buffer<i32>",
+                            f"{cand_dir} buffer<f32>",
+                            "i32",
+                            "i32",
+                            "i32",
+                        ],
+                        "grid": ["seqs", 1, 1],
+                        "block": [256, 1, 1],
+                        "pdl": True,
+                        "args": [
+                            {"param": 5},
+                            {"param": 6},
+                            {"param": 7},
+                            {"param": 8},
+                            {"param": 9},
+                            {"param": 10},
+                            {"param": 11},
+                            {"param": 12},
+                            {"param": 13},
+                            {"param": 14},
+                            {"param": 15},
+                            {"param": 16},
+                            {"param": 17},
+                            {"param": 20},
+                            {"param": 19},
+                            _i32(220),
+                        ],
+                    },
+                ]
+            },
+        }
+    _cuda_op(
+        ops,
+        "markov_build_tree_m8",
+        "spec_markov_rows",
+        "kern_markov_build_tree_m8",
+        [
+            "in buffer<i64>",
+            "in buffer<i64>",
+            "in buffer<i64>",
+            "in buffer<i32>",
+            "in buffer<i32>",
+            "in buffer<f32>",
+            "out buffer<i64>",
+            "out buffer<i32>",
+            "out buffer<i32>",
+            "out buffer<i64>",
+            "out buffer<i64>",
+        ],
+        ["seqs", 1, 1],
+        32,
+    )
+    for op_name, cand_dir in (
+        ("markov_beam_fold_fp8_rej_step0", "out"),
+        ("markov_beam_fold_fp8_rej_step", "inout"),
+    ):
+        ops[op_name] = {
+            "params": [
+                "in buffer<bf16>",
+                "in buffer<fp8e4m3>",
+                "in buffer<f32>",
+                "in buffer<bf16>",
+                "in buffer<bf16>",
+                "out buffer<f32>",
+                "out buffer<i32>",
+                "out buffer<f32>",
+                "out buffer<f32>",
+                "in buffer<bf16>",
+                "inout buffer<bf16>",
+                "out buffer<i64>",
+                "inout buffer<f32>",
+                "inout buffer<i32>",
+                f"{cand_dir} buffer<i64>",
+                f"{cand_dir} buffer<i32>",
+                f"{cand_dir} buffer<i32>",
+                f"{cand_dir} buffer<f32>",
+                f"{cand_dir} buffer<i32>",
+                f"{cand_dir} buffer<i32>",
+                f"{cand_dir} buffer<i32>",
+                f"{cand_dir} buffer<f32>",
+                "in buffer<f32>",
+                "in buffer<i32>",
+                "in buffer<f32>",
+                "in buffer<f32>",
+                "in buffer<i64>",
+                "in buffer<i32>",
+                "i32",
+                "i32",
+                "i32",
+                "f32",
+                "i32",
+                "i32",
+                "i32",
+                "i32",
+            ],
+            "impl": {
+                "launches": [
+                    {
+                        "module": "spec_markov_rows",
+                        "entry": "kern_markov_fold_fp8_top3_lse_partial",
+                        "params": [
+                            "in buffer<bf16>",
+                            "in buffer<fp8e4m3>",
+                            "in buffer<f32>",
+                            "in buffer<bf16>",
+                            "in buffer<bf16>",
+                            "out buffer<f32>",
+                            "out buffer<i32>",
+                            "out buffer<f32>",
+                            "out buffer<f32>",
+                            "i32",
+                            "i32",
+                            "i32",
+                            "f32",
+                            "i32",
+                            "i32",
+                            "i32",
+                        ],
+                        "grid": [220, 1, 1],
+                        "block": [256, 1, 1],
+                        "args": [
+                            {"param": 0},
+                            {"param": 1},
+                            {"param": 2},
+                            {"param": 3},
+                            {"param": 4},
+                            {"param": 5},
+                            {"param": 6},
+                            {"param": 7},
+                            {"param": 8},
+                            {"param": 28},
+                            {"param": 29},
+                            {"param": 30},
+                            {"param": 31},
+                            {"param": 32},
+                            {"param": 33},
+                            {"param": 34},
+                        ],
+                    },
+                    {
+                        "module": "spec_markov_rows",
+                        "entry": "kern_markov_beam_step_finalize_rej",
+                        "params": [
+                            "in buffer<f32>",
+                            "in buffer<i32>",
+                            "in buffer<f32>",
+                            "in buffer<f32>",
+                            "in buffer<bf16>",
+                            "inout buffer<bf16>",
+                            "out buffer<i64>",
+                            "inout buffer<f32>",
+                            "inout buffer<i32>",
+                            f"{cand_dir} buffer<i64>",
+                            f"{cand_dir} buffer<i32>",
+                            f"{cand_dir} buffer<i32>",
+                            f"{cand_dir} buffer<f32>",
+                            f"{cand_dir} buffer<i32>",
+                            f"{cand_dir} buffer<i32>",
+                            f"{cand_dir} buffer<i32>",
+                            f"{cand_dir} buffer<f32>",
+                            "in buffer<f32>",
+                            "in buffer<i32>",
+                            "in buffer<f32>",
+                            "in buffer<f32>",
+                            "in buffer<i64>",
+                            "in buffer<i32>",
+                            "i32",
+                            "i32",
+                            "i32",
+                            "i32",
+                        ],
+                        "grid": ["seqs", 1, 1],
+                        "block": [256, 1, 1],
+                        "pdl": True,
+                        "args": [
+                            {"param": 5},
+                            {"param": 6},
+                            {"param": 7},
+                            {"param": 8},
+                            {"param": 9},
+                            {"param": 10},
+                            {"param": 11},
+                            {"param": 12},
+                            {"param": 13},
+                            {"param": 14},
+                            {"param": 15},
+                            {"param": 16},
+                            {"param": 17},
+                            {"param": 18},
+                            {"param": 19},
+                            {"param": 20},
+                            {"param": 21},
+                            {"param": 22},
+                            {"param": 23},
+                            {"param": 24},
+                            {"param": 25},
+                            {"param": 26},
+                            {"param": 27},
+                            {"param": 30},
+                            {"param": 29},
+                            _i32(220),
+                            {"param": 35},
+                        ],
+                    },
+                ]
+            },
+        }
+    _cuda_op(
+        ops,
+        "markov_build_tree_m8_rej",
+        "spec_markov_rows",
+        "kern_markov_build_tree_m8_rej",
+        [
+            "in buffer<i64>",
+            "in buffer<i64>",
+            "in buffer<i64>",
+            "in buffer<i32>",
+            "in buffer<i32>",
+            "in buffer<f32>",
+            "in buffer<i32>",
+            "in buffer<i32>",
+            "in buffer<i32>",
+            "in buffer<f32>",
+            "out buffer<i64>",
+            "out buffer<i32>",
+            "out buffer<i32>",
+            "out buffer<i64>",
+            "out buffer<i64>",
+            "out buffer<i32>",
+            "out buffer<f32>",
         ],
         ["seqs", 1, 1],
         32,
@@ -2423,6 +3172,15 @@ def register_ops(
             sampling_target,
             axis_var="tokens",
         )
+        ops["verify_softcap_tree_reject_sample"] = verify_softcap_tree_reject_sample_op(
+            VOCAB_PADDED,
+            VOCAB_UNPADDED,
+            SOFTCAP,
+            rows_max,
+            spec["sampling"],
+            sampling_target,
+            axis_var="tokens",
+        )
     else:
         ops["verify_sample"] = sampling_op(
             VOCAB_PADDED,
@@ -2773,6 +3531,8 @@ def emit_round_program(
     taps_buf: str | None = None,
     lines_buf: str = "d.lines",
     valid_buf: str | None = None,
+    tree_mode: str = "off",
+    rej_mode: str = "off",
 ) -> dict:
     """Assemble `programs['round']` with `batch: {groups: max_seqs, rows: 8}`, `graph: True`."""
     taps_name = taps_buf or layout.taps_buf
@@ -3061,113 +3821,348 @@ def emit_round_program(
             label="markov.ctx_proj",
         ),
         _call("dspark_markov_add_bias", _b("d.markov_ctx"), _b("d.rnn_bias"), label="markov.ctx_bias"),
-        _call(
-            "spec_zeros_bf16",
-            _b("d.markov_state"),
-            _expr(_mul("seqs", DSPARK_MARKOV_RANK)),
-            label="markov.zero_state",
-        ),
     ]
 
-    for step in range(DSPARK_NUM_SPEC):
-        prev_buf = _b("d.anchor") if step == 0 else _b("d.draft")
-        prev_off = 0 if step == 0 else step - 1
-        prev_stride = 1 if step == 0 else DSPARK_NUM_SPEC
-        calls += [
-            _call(
-                "dspark_markov_state_concat",
-                _b("d.markov_state"),
-                prev_buf,
-                _b("d.markov_head.markov_w1.weight"),
-                _b("d.markov_in"),
-                _i32(prev_off),
-                _i32(prev_stride),
-                label=f"markov.s{step}.state_concat",
-            ),
-            _call(
-                "dspark_markov_state_proj_f32",
-                _b("d.markov_in"),
-                _b("d.w_state"),
-                _b("d.markov_state_part"),
-                _var("seqs"),
-                _i32(3 * DSPARK_MARKOV_RANK),
-                _i32(2 * DSPARK_MARKOV_RANK),
-                label=f"markov.s{step}.state_proj",
-            ),
-            _call(
-                "dspark_markov_gate_add",
-                _b("d.markov_ctx"),
-                _b("d.markov_state_part"),
-                _b("d.markov_state"),
-                _b("d.markov_state"),
-                _b("d.markov_latent"),
-                _i32(step),
-                label=f"markov.s{step}.gate",
-            ),
-            _call(
-                "dspark_markov_fold_fp8_argmax",
-                _b("d.markov_latent"),
-                _b("d.fold_weight_fp8"),
-                _b("d.fold_weight_fp8_scale"),
-                _b("d.fold_bias"),
-                _b("d.base_logits"),
-                _b("d.argmax_pmax"),
-                _b("d.argmax_pidx"),
-                _b("d.draft", step * 8),
-                _var("seqs"),
-                _i32(step),
-                _f32(SOFTCAP),
-                _i32(VOCAB_PADDED),
-                _i32(VOCAB_UNPADDED),
-                _i32(DSPARK_NUM_SPEC),
-                label=f"markov.s{step}.fold_argmax",
-            ),
-        ]
+    use_rej = (tree_mode == "dynamic") and (rej_mode in ("top16_tree", "top16_chain"))
+    rej_chain_only = 1 if rej_mode == "top16_chain" else 0
 
-    # 4. Splice verify ids + target verify forward
-    calls.append(
-        _call(
-            "spec_splice_verify",
-            _b("d.anchor"),
-            _b("d.draft"),
-            _b("d.verify_ids"),
-            _i32(DSPARK_BLOCK_SIZE),
-            _i32(DSPARK_NUM_SPEC),
-            label="spec.splice_verify",
+    if tree_mode == "dynamic":
+        # M=8, W=2, K=3 dynamic EAGLE-2 probability beam tree inside Inkling2MarkovHead
+        for step in range(DSPARK_NUM_SPEC):
+            w_cur = 1 if step == 0 else 2
+            prev_buf = _b("d.anchor") if step == 0 else _b("d.beam_prev")
+            proj_op = "dspark_markov_state_proj_f32" if w_cur == 1 else "dspark_markov_state_proj_f32_beam2"
+            proj_m = _var("seqs") if w_cur == 1 else _expr(_mul("seqs", 2))
+            if use_rej:
+                fold_op = "markov_beam_fold_fp8_rej_step0" if step == 0 else "markov_beam_fold_fp8_rej_step"
+                fold_call = _call(
+                    fold_op,
+                    _b("d.beam_latent"),
+                    _b("d.fold_weight_fp8"),
+                    _b("d.fold_weight_fp8_scale"),
+                    _b("d.fold_bias"),
+                    _b("d.base_logits"),
+                    _b("d.beam_topv"),
+                    _b("d.beam_topi"),
+                    _b("d.beam_lse_m"),
+                    _b("d.beam_lse_s"),
+                    _b("d.beam_state_next"),
+                    _b("d.beam_state"),
+                    _b("d.beam_prev"),
+                    _b("d.beam_cum_logp"),
+                    _b("d.beam_cand_idx"),
+                    _b("d.cand_tok"),
+                    _b("d.cand_parent"),
+                    _b("d.cand_depth"),
+                    _b("d.cand_logp"),
+                    _b("d.cand_sib_rank"),
+                    _b("d.cand_child_qslot"),
+                    _b("d.beam_q_ids"),
+                    _b("d.beam_q_probs"),
+                    _b("temperature"),
+                    _b("top_k"),
+                    _b("top_p"),
+                    _b("min_p"),
+                    _b("seed"),
+                    _b("lengths"),
+                    _var("seqs"),
+                    _i32(w_cur),
+                    _i32(step),
+                    _f32(SOFTCAP),
+                    _i32(VOCAB_PADDED),
+                    _i32(VOCAB_UNPADDED),
+                    _i32(DSPARK_NUM_SPEC),
+                    _i32(rej_chain_only),
+                    label=f"markov.beam.s{step}.fold_rej",
+                )
+            else:
+                fold_op = "markov_beam_fold_fp8_top3_step0" if step == 0 else "markov_beam_fold_fp8_top3_step"
+                fold_call = _call(
+                    fold_op,
+                    _b("d.beam_latent"),
+                    _b("d.fold_weight_fp8"),
+                    _b("d.fold_weight_fp8_scale"),
+                    _b("d.fold_bias"),
+                    _b("d.base_logits"),
+                    _b("d.beam_topv"),
+                    _b("d.beam_topi"),
+                    _b("d.beam_lse_m"),
+                    _b("d.beam_lse_s"),
+                    _b("d.beam_state_next"),
+                    _b("d.beam_state"),
+                    _b("d.beam_prev"),
+                    _b("d.beam_cum_logp"),
+                    _b("d.beam_cand_idx"),
+                    _b("d.cand_tok"),
+                    _b("d.cand_parent"),
+                    _b("d.cand_depth"),
+                    _b("d.cand_logp"),
+                    _var("seqs"),
+                    _i32(w_cur),
+                    _i32(step),
+                    _f32(SOFTCAP),
+                    _i32(VOCAB_PADDED),
+                    _i32(VOCAB_UNPADDED),
+                    _i32(DSPARK_NUM_SPEC),
+                    label=f"markov.beam.s{step}.fold_top3",
+                )
+            calls += [
+                _call(
+                    f"markov_beam_state_concat_w{w_cur}",
+                    _b("d.beam_state"),
+                    _b("d.anchor"),
+                    prev_buf,
+                    _b("d.markov_head.markov_w1.weight"),
+                    _b("d.beam_in"),
+                    _b("d.beam_cum_logp"),
+                    _b("d.beam_cand_idx"),
+                    _i32(step),
+                    _i32(w_cur),
+                    label=f"markov.beam.s{step}.concat",
+                ),
+                _call(
+                    proj_op,
+                    _b("d.beam_in"),
+                    _b("d.w_state"),
+                    _b("d.beam_state_part"),
+                    proj_m,
+                    _i32(3 * DSPARK_MARKOV_RANK),
+                    _i32(2 * DSPARK_MARKOV_RANK),
+                    label=f"markov.beam.s{step}.proj",
+                ),
+                _call(
+                    f"markov_beam_gate_add_w{w_cur}",
+                    _b("d.markov_ctx"),
+                    _b("d.beam_state_part"),
+                    _b("d.beam_state"),
+                    _b("d.beam_state_next"),
+                    _b("d.beam_latent"),
+                    _i32(step),
+                    _i32(w_cur),
+                    label=f"markov.beam.s{step}.gate",
+                ),
+                fold_call,
+            ]
+        if use_rej:
+            calls.append(
+                _call(
+                    "markov_build_tree_m8_rej",
+                    _b("d.anchor"),
+                    _b("positions"),
+                    _b("d.cand_tok"),
+                    _b("d.cand_parent"),
+                    _b("d.cand_depth"),
+                    _b("d.cand_logp"),
+                    _b("d.cand_sib_rank"),
+                    _b("d.cand_child_qslot"),
+                    _b("d.beam_q_ids"),
+                    _b("d.beam_q_probs"),
+                    _b("d.verify_ids"),
+                    _b("d.tree_parent"),
+                    _b("d.tree_depth"),
+                    _b("d.tree_mask"),
+                    _b("d.tree_pos"),
+                    _b("d.tree_q_ids"),
+                    _b("d.tree_q_probs"),
+                    label="markov.build_tree_m8_rej",
+                )
+            )
+        else:
+            calls.append(
+                _call(
+                    "markov_build_tree_m8",
+                    _b("d.anchor"),
+                    _b("positions"),
+                    _b("d.cand_tok"),
+                    _b("d.cand_parent"),
+                    _b("d.cand_depth"),
+                    _b("d.cand_logp"),
+                    _b("d.verify_ids"),
+                    _b("d.tree_parent"),
+                    _b("d.tree_depth"),
+                    _b("d.tree_mask"),
+                    _b("d.tree_pos"),
+                    label="markov.build_tree_m8",
+                )
+            )
+    else:
+        calls.append(
+            _call(
+                "spec_zeros_bf16",
+                _b("d.markov_state"),
+                _expr(_mul("seqs", DSPARK_MARKOV_RANK)),
+                label="markov.zero_state",
+            )
         )
-    )
+        for step in range(DSPARK_NUM_SPEC):
+            prev_buf = _b("d.anchor") if step == 0 else _b("d.draft")
+            prev_off = 0 if step == 0 else step - 1
+            prev_stride = 1 if step == 0 else DSPARK_NUM_SPEC
+            calls += [
+                _call(
+                    "dspark_markov_state_concat",
+                    _b("d.markov_state"),
+                    prev_buf,
+                    _b("d.markov_head.markov_w1.weight"),
+                    _b("d.markov_in"),
+                    _i32(prev_off),
+                    _i32(prev_stride),
+                    label=f"markov.s{step}.state_concat",
+                ),
+                _call(
+                    "dspark_markov_state_proj_f32",
+                    _b("d.markov_in"),
+                    _b("d.w_state"),
+                    _b("d.markov_state_part"),
+                    _var("seqs"),
+                    _i32(3 * DSPARK_MARKOV_RANK),
+                    _i32(2 * DSPARK_MARKOV_RANK),
+                    label=f"markov.s{step}.state_proj",
+                ),
+                _call(
+                    "dspark_markov_gate_add",
+                    _b("d.markov_ctx"),
+                    _b("d.markov_state_part"),
+                    _b("d.markov_state"),
+                    _b("d.markov_state"),
+                    _b("d.markov_latent"),
+                    _i32(step),
+                    label=f"markov.s{step}.gate",
+                ),
+                _call(
+                    "dspark_markov_fold_fp8_argmax",
+                    _b("d.markov_latent"),
+                    _b("d.fold_weight_fp8"),
+                    _b("d.fold_weight_fp8_scale"),
+                    _b("d.fold_bias"),
+                    _b("d.base_logits"),
+                    _b("d.argmax_pmax"),
+                    _b("d.argmax_pidx"),
+                    _b("d.draft", step * 8),
+                    _var("seqs"),
+                    _i32(step),
+                    _f32(SOFTCAP),
+                    _i32(VOCAB_PADDED),
+                    _i32(VOCAB_UNPADDED),
+                    _i32(DSPARK_NUM_SPEC),
+                    label=f"markov.s{step}.fold_argmax",
+                ),
+            ]
+        # 4. Splice verify ids + optional chain tree meta
+        calls.append(
+            _call(
+                "spec_splice_verify",
+                _b("d.anchor"),
+                _b("d.draft"),
+                _b("d.verify_ids"),
+                _i32(DSPARK_BLOCK_SIZE),
+                _i32(DSPARK_NUM_SPEC),
+                label="spec.splice_verify",
+            )
+        )
+        if tree_mode == "chain":
+            calls.append(
+                _call(
+                    "init_chain_tree_meta",
+                    _b("positions"),
+                    _b("d.tree_parent"),
+                    _b("d.tree_depth"),
+                    _b("d.tree_mask"),
+                    _b("d.tree_pos"),
+                    label="spec.init_chain_tree_meta",
+                )
+            )
     calls.extend(target_verify_calls)
 
-    # 5. Target softcap + vocab mask + sampling expansion + verify sampling + spec_count
+    # 5. Target softcap + vocab mask + sampling expansion + verify sampling + spec_count / tree_match
     sampling_names = ("temperature", "top_k", "top_p", "min_p", "seed", "lengths")
+    use_tree = tree_mode != "off"
+    sample_out_buf = "d.verify_raw_tokens" if use_tree else "verify_tokens"
     if layout.target_verify_logits_dtype == "f32":
-        calls += [
-            _call(
-                "spec_sampling",
-                *[_b(n) for n in sampling_names],
-                *[_b("d.sample." + n) for n in sampling_names],
-                _i32(DSPARK_BLOCK_SIZE),
-                label="verify.spec_sampling",
-            ),
-            _call(
-                "verify_softcap_sample",
-                _b(layout.target_verify_logits_buf),
-                _b("d.sample.lengths"),
-                *[_b("d.sample." + n) for n in sampling_names[:-1]],
-                _b("verify_tokens"),
-                _var("tokens"),
-                label="verify.softcap_sample",
-            ),
-            _call(
-                "kern_spec_count",
-                _b("d.draft"),
-                _b("verify_tokens"),
-                _b("accepted"),
-                _i32(DSPARK_BLOCK_SIZE),
-                _i32(DSPARK_NUM_SPEC),
-                label="spec.count",
-            ),
-        ]
+        if use_tree and use_rej:
+            calls += [
+                _call(
+                    "spec_sampling_tree",
+                    *[_b(n) for n in sampling_names],
+                    _b("d.tree_depth"),
+                    *[_b("d.sample." + n) for n in sampling_names],
+                    _i32(DSPARK_BLOCK_SIZE),
+                    label="verify.spec_sampling",
+                ),
+                _call(
+                    "verify_softcap_tree_reject_sample",
+                    _b(layout.target_verify_logits_buf),
+                    _b("d.sample.lengths"),
+                    *[_b("d.sample." + n) for n in sampling_names[:-1]],
+                    _b("d.verify_ids"),
+                    _b("d.tree_parent"),
+                    _b("d.tree_q_ids"),
+                    _b("d.tree_q_probs"),
+                    _b("verify_tokens"),
+                    _b("accepted"),
+                    _b("d.accepted_slots"),
+                    _var("tokens"),
+                    label="verify.softcap_tree_reject_sample",
+                ),
+            ]
+        elif use_tree:
+            calls += [
+                _call(
+                    "spec_sampling_tree",
+                    *[_b(n) for n in sampling_names],
+                    _b("d.tree_depth"),
+                    *[_b("d.sample." + n) for n in sampling_names],
+                    _i32(DSPARK_BLOCK_SIZE),
+                    label="verify.spec_sampling",
+                ),
+                _call(
+                    "verify_softcap_sample",
+                    _b(layout.target_verify_logits_buf),
+                    _b("d.sample.lengths"),
+                    *[_b("d.sample." + n) for n in sampling_names[:-1]],
+                    _b(sample_out_buf),
+                    _var("tokens"),
+                    label="verify.softcap_sample",
+                ),
+                _call(
+                    "spec_tree_match",
+                    _b("d.verify_ids"),
+                    _b("d.tree_parent"),
+                    _b("d.verify_raw_tokens"),
+                    _b("verify_tokens"),
+                    _b("accepted"),
+                    _b("d.accepted_slots"),
+                    label="spec.tree_match",
+                ),
+            ]
+        else:
+            calls += [
+                _call(
+                    "spec_sampling",
+                    *[_b(n) for n in sampling_names],
+                    *[_b("d.sample." + n) for n in sampling_names],
+                    _i32(DSPARK_BLOCK_SIZE),
+                    label="verify.spec_sampling",
+                ),
+                _call(
+                    "verify_softcap_sample",
+                    _b(layout.target_verify_logits_buf),
+                    _b("d.sample.lengths"),
+                    *[_b("d.sample." + n) for n in sampling_names[:-1]],
+                    _b("verify_tokens"),
+                    _var("tokens"),
+                    label="verify.softcap_sample",
+                ),
+                _call(
+                    "kern_spec_count",
+                    _b("d.draft"),
+                    _b("verify_tokens"),
+                    _b("accepted"),
+                    _i32(DSPARK_BLOCK_SIZE),
+                    _i32(DSPARK_NUM_SPEC),
+                    label="spec.count",
+                ),
+            ]
     else:
         calls += [
             _call(
@@ -3239,6 +4234,18 @@ def emit_round_program(
                 label="spec.swa_commit",
             ),
         ]
+
+    if use_tree:
+        calls.append(
+            _call(
+                "compact_taps_tree",
+                _b(taps_name),
+                _b("accepted"),
+                _b("d.accepted_slots"),
+                _i32(4 * DSPARK_HIDDEN),
+                label="dspark.commit.compact_taps",
+            )
+        )
 
     calls += _emit_context_store_calls(
         layout, "commit", taps_buf=taps_name, lines_buf=lines_buf, valid_buf=valid_buf

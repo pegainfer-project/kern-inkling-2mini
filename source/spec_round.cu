@@ -52,6 +52,64 @@ extern "C" __global__ void kern_ones_i32(int* __restrict__ out, int n) {
   if (i < n) out[i] = 1;
 }
 
+// Initialize chain-equivalent tree metadata for Step 1 bit-identical verification.
+// Grid: [seqs, 1, 1], Block: [8, 1, 1]
+extern "C" __global__ void kern_init_chain_tree_meta(
+    const long long* __restrict__ positions,
+    int* __restrict__ tree_parent,
+    int* __restrict__ tree_depth,
+    unsigned long long* __restrict__ tree_mask,
+    long long* __restrict__ tree_pos) {
+  const int seq = blockIdx.x;
+  const int j = threadIdx.x;
+  if (j < 8) {
+    const int row = (seq << 3) + j;
+    tree_parent[row] = j - 1;
+    tree_depth[row] = j;
+    tree_pos[row] = positions[row];
+    if (j == 0) {
+      tree_mask[seq] = 0xFF7F3F1F0F070301ULL;
+    }
+  }
+}
+
+// Walk tree from root (slot 0) along matching children to find accepted path.
+// Outputs contiguous verify_tokens[seq, 0..nacc-1], accepted[seq], and accepted_slots[seq, 0..7].
+// Grid: [seqs, 1, 1], Block: [1, 1, 1]
+extern "C" __global__ void kern_spec_tree_match(
+    const long long* __restrict__ verify_ids,
+    const int* __restrict__ tree_parent,
+    const long long* __restrict__ verify_raw_tokens,
+    long long* __restrict__ verify_tokens,
+    int* __restrict__ accepted,
+    int* __restrict__ accepted_slots) {
+  const int seq = blockIdx.x;
+  if (threadIdx.x != 0) return;
+  const int base = seq << 3;
+  int cur = 0;
+  int nacc = 0;
+  while (nacc < 8) {
+    accepted_slots[base + nacc] = cur;
+    const long long target_tok = verify_raw_tokens[base + cur];
+    verify_tokens[base + nacc] = target_tok;
+    ++nacc;
+    int next_slot = -1;
+    for (int c = cur + 1; c < 8; ++c) {
+      if (tree_parent[base + c] == cur && verify_ids[base + c] == target_tok) {
+        next_slot = c;
+        break;
+      }
+    }
+    if (next_slot < 0) break;
+    cur = next_slot;
+  }
+  for (int j = nacc; j < 8; ++j) {
+    accepted_slots[base + j] = j;
+    verify_tokens[base + j] = verify_raw_tokens[base + j];
+  }
+  accepted[seq] = nacc;
+}
+
 // ============================================================================
 // SM120 Blackwell Transposed-MMA Split-KV Paged FP8 Attention for DSpark Layer 1
 // Bidirectional block attention: Qlen=8, H=24, HKV=8, G=3, M=24, D=128, PAGE=64

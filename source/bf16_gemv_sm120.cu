@@ -527,3 +527,402 @@ extern "C" __global__ __launch_bounds__(256, 3) void kern_bf16_gemm_pair_m64_sm1
   const bool s1 = (blockIdx.y != 0);
   run_v8_mma_pdl<4, false, 1>(s1 ? A1 : A0, s1 ? W1 : W0, s1 ? C1 : C0, M, N, K);
 }
+
+// ===========================================================================
+// Fixed 12-bit Lossless BF16 Weight Compression (exp = idx + base, zero-table
+// dual-layout fallback: 0.02% escape reads exact BF16 from Prefill W -> 0-ULP
+// bit-identical to original BF16 MMA/GEMV with zero CSR/COO buffers!)
+// ===========================================================================
+namespace {
+
+__device__ __forceinline__ uint4 ld_w_v4(const void* ptr) {
+  uint4 r;
+  asm volatile(
+      "ld.global.nc.L1::no_allocate.L2::256B.v4.b32 {%0, %1, %2, %3}, [%4];"
+      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+      : "l"(ptr));
+  return r;
+}
+
+__device__ __forceinline__ uint2 ld_w_v2(const void* ptr) {
+  uint2 r;
+  asm volatile(
+      "ld.global.nc.L1::no_allocate.L2::256B.v2.b32 {%0, %1}, [%2];"
+      : "=r"(r.x), "=r"(r.y)
+      : "l"(ptr));
+  return r;
+}
+
+__device__ __forceinline__ uint32_t bf12_unpack_pair(
+    uint32_t sm_pair_lo, uint32_t e_byte, uint32_t base_pair) {
+  uint32_t s_m = ((sm_pair_lo & 0x00800080u) << 8) | (sm_pair_lo & 0x007F007Fu);
+  uint32_t ep  = ((e_byte & 0x0Fu) << 7) | ((e_byte & 0xF0u) << 19);
+  return (s_m | ep) + base_pair;
+}
+
+__device__ __forceinline__ u32x8 bf12_unpack_16_exact(
+    uint4 sm, uint2 e4, uint32_t base_pair, const uint16_t* __restrict__ w_fallback, bool w_ok) {
+  u32x8 w;
+  uint32_t p0 = __byte_perm(sm.x, 0u, 0x4140u);
+  uint32_t p1 = __byte_perm(sm.x, 0u, 0x4342u);
+  uint32_t p2 = __byte_perm(sm.y, 0u, 0x4140u);
+  uint32_t p3 = __byte_perm(sm.y, 0u, 0x4342u);
+  uint32_t p4 = __byte_perm(sm.z, 0u, 0x4140u);
+  uint32_t p5 = __byte_perm(sm.z, 0u, 0x4342u);
+  uint32_t p6 = __byte_perm(sm.w, 0u, 0x4140u);
+  uint32_t p7 = __byte_perm(sm.w, 0u, 0x4342u);
+
+  w.v[0] = bf12_unpack_pair(p0, (e4.x      ) & 0xFFu, base_pair);
+  w.v[1] = bf12_unpack_pair(p1, (e4.x >>  8) & 0xFFu, base_pair);
+  w.v[2] = bf12_unpack_pair(p2, (e4.x >> 16) & 0xFFu, base_pair);
+  w.v[3] = bf12_unpack_pair(p3, (e4.x >> 24)        , base_pair);
+  w.v[4] = bf12_unpack_pair(p4, (e4.y      ) & 0xFFu, base_pair);
+  w.v[5] = bf12_unpack_pair(p5, (e4.y >>  8) & 0xFFu, base_pair);
+  w.v[6] = bf12_unpack_pair(p6, (e4.y >> 16) & 0xFFu, base_pair);
+  w.v[7] = bf12_unpack_pair(p7, (e4.y >> 24)        , base_pair);
+
+  // SWAR check for any nibble == 0xF (false ~99.7% of the time).
+  // On the 0.3% chunks containing an escape weight, fetch the exact BF16 directly from
+  // the Prefill W buffer -> 0-ULP bit-identical to original BF16 with zero outlier tables!
+  uint32_t f0 = (e4.x & (e4.x >> 1) & (e4.x >> 2) & (e4.x >> 3)) & 0x11111111u;
+  uint32_t f1 = (e4.y & (e4.y >> 1) & (e4.y >> 2) & (e4.y >> 3)) & 0x11111111u;
+  if (__builtin_expect((f0 | f1) != 0u && w_ok, 0)) {
+    if (f0) {
+      if (f0 & 0x00000001u) w.v[0] = (w.v[0] & 0xFFFF0000u) | w_fallback[0];
+      if (f0 & 0x00000010u) w.v[0] = (w.v[0] & 0x0000FFFFu) | (static_cast<uint32_t>(w_fallback[1]) << 16);
+      if (f0 & 0x00000100u) w.v[1] = (w.v[1] & 0xFFFF0000u) | w_fallback[2];
+      if (f0 & 0x00001000u) w.v[1] = (w.v[1] & 0x0000FFFFu) | (static_cast<uint32_t>(w_fallback[3]) << 16);
+      if (f0 & 0x00010000u) w.v[2] = (w.v[2] & 0xFFFF0000u) | w_fallback[4];
+      if (f0 & 0x00100000u) w.v[2] = (w.v[2] & 0x0000FFFFu) | (static_cast<uint32_t>(w_fallback[5]) << 16);
+      if (f0 & 0x01000000u) w.v[3] = (w.v[3] & 0xFFFF0000u) | w_fallback[6];
+      if (f0 & 0x10000000u) w.v[3] = (w.v[3] & 0x0000FFFFu) | (static_cast<uint32_t>(w_fallback[7]) << 16);
+    }
+    if (f1) {
+      if (f1 & 0x00000001u) w.v[4] = (w.v[4] & 0xFFFF0000u) | w_fallback[8];
+      if (f1 & 0x00000010u) w.v[4] = (w.v[4] & 0x0000FFFFu) | (static_cast<uint32_t>(w_fallback[9]) << 16);
+      if (f1 & 0x00000100u) w.v[5] = (w.v[5] & 0xFFFF0000u) | w_fallback[10];
+      if (f1 & 0x00001000u) w.v[5] = (w.v[5] & 0x0000FFFFu) | (static_cast<uint32_t>(w_fallback[11]) << 16);
+      if (f1 & 0x00010000u) w.v[6] = (w.v[6] & 0xFFFF0000u) | w_fallback[12];
+      if (f1 & 0x00100000u) w.v[6] = (w.v[6] & 0x0000FFFFu) | (static_cast<uint32_t>(w_fallback[13]) << 16);
+      if (f1 & 0x01000000u) w.v[7] = (w.v[7] & 0xFFFF0000u) | w_fallback[14];
+      if (f1 & 0x10000000u) w.v[7] = (w.v[7] & 0x0000FFFFu) | (static_cast<uint32_t>(w_fallback[15]) << 16);
+    }
+  }
+  return w;
+}
+
+template <bool OUT_F32>
+__device__ __forceinline__ void run_bf12_mma_m8_pdl(
+    const bf16* __restrict__ A,
+    const bf16* __restrict__ W_orig,
+    const uint8_t* __restrict__ W_sm,
+    const uint8_t* __restrict__ W_e4,
+    const uint32_t* __restrict__ meta,
+    void* __restrict__ C_void,
+    int M, int N, int K) {
+  if (M <= 0 || N <= 0 || K <= 0) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+  constexpr int WARPS_K = 8;
+  constexpr int K_STEP = 64 * WARPS_K;
+  const int bn = (N >= 1024 || N < 128) ? 8 : 4;
+  const int num_tiles = (N + bn - 1) / bn;
+  if (blockIdx.x >= num_tiles) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+
+  const uint32_t base_pair = meta[0];
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  __shared__ float4 s_red[WARPS_K - 1][32];
+  const int k0 = warp * 64;
+  const bf16* a_base = A + t * 16;
+
+  for (int tile = blockIdx.x; tile < num_tiles; tile += gridDim.x) {
+    const int n_base = tile * bn;
+    const int n_row = n_base + g;
+    const bool w_ok = (g < bn) && (n_row < N);
+    const uint16_t* wo_base = reinterpret_cast<const uint16_t*>(W_orig) + static_cast<int64_t>(n_row) * K + t * 16;
+    const uint8_t* sm_base = W_sm + static_cast<int64_t>(n_row) * K + t * 16;
+    const uint8_t* e4_base = W_e4 + static_cast<int64_t>(n_row) * (K >> 1) + t * 8;
+
+    uint4 sm_cur = (w_ok && k0 < K) ? ld_w_v4(sm_base + k0) : uint4{};
+    uint2 e4_cur = (w_ok && k0 < K) ? ld_w_v2(e4_base + (k0 >> 1)) : uint2{};
+
+    if (tile == blockIdx.x) {
+      pdl_wait();
+    }
+
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int k = k0; k < K; k += K_STEP) {
+      const int k_next = k + K_STEP;
+      uint4 sm_nxt = (w_ok && k_next < K) ? ld_w_v4(sm_base + k_next) : uint4{};
+      uint2 e4_nxt = (w_ok && k_next < K) ? ld_w_v2(e4_base + (k_next >> 1)) : uint2{};
+      u32x8 x0 = (g < M) ? ld_x_v8(a_base + static_cast<int64_t>(g) * K + k) : u32x8{};
+      u32x8 x1 = {};
+      u32x8 w_cur = w_ok ? bf12_unpack_16_exact(sm_cur, e4_cur, base_pair, wo_base + k, true) : u32x8{};
+      mma_v8_step(acc, x0, x1, w_cur);
+      sm_cur = sm_nxt;
+      e4_cur = e4_nxt;
+    }
+
+    if (warp > 0) {
+      s_red[warp - 1][lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    }
+    __syncthreads();
+
+    if (tile + gridDim.x >= num_tiles) {
+      pdl_launch_dependents();
+    }
+
+    if (warp == 0) {
+      const int col0 = n_base + 2 * t;
+      const int col1 = col0 + 1;
+      const bool c0_ok = (2 * t < bn) && (col0 < N);
+      const bool c1_ok = (2 * t + 1 < bn) && (col1 < N);
+      if (c0_ok) {
+#pragma unroll
+        for (int w = 0; w < WARPS_K - 1; ++w) {
+          float4 v = s_red[w][lane];
+          acc[0] += v.x;
+          acc[1] += v.y;
+        }
+        if (g < M) {
+          if constexpr (OUT_F32) {
+            float* C = static_cast<float*>(C_void);
+            C[static_cast<int64_t>(g) * N + col0] = acc[0];
+            if (c1_ok) C[static_cast<int64_t>(g) * N + col1] = acc[1];
+          } else {
+            bf16* C = static_cast<bf16*>(C_void);
+            const bool c_align4 = ((N & 1) == 0) && ((reinterpret_cast<uintptr_t>(C) & 3u) == 0u);
+            if (c1_ok && c_align4) {
+              *reinterpret_cast<__nv_bfloat162*>(C + static_cast<int64_t>(g) * N + col0) =
+                  __floats2bfloat162_rn(acc[0], acc[1]);
+            } else {
+              C[static_cast<int64_t>(g) * N + col0] = __float2bfloat16_rn(acc[0]);
+              if (c1_ok) C[static_cast<int64_t>(g) * N + col1] = __float2bfloat16_rn(acc[1]);
+            }
+          }
+        }
+      }
+    }
+    if (tile + gridDim.x < num_tiles) {
+      __syncthreads();
+    }
+  }
+}
+
+__device__ __forceinline__ void run_bf12_gemv_m1_pdl(
+    const bf16* __restrict__ A,
+    const bf16* __restrict__ W_orig,
+    const uint8_t* __restrict__ W_sm,
+    const uint8_t* __restrict__ W_e4,
+    const uint32_t* __restrict__ meta,
+    bf16* __restrict__ C,
+    int M, int N, int K) {
+  if (M <= 0 || N <= 0 || K <= 0) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+  const uint32_t base_pair = meta[0];
+  constexpr int WARPS = 8;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int global_warp = blockIdx.x * WARPS + warp;
+  const int total_warps = gridDim.x * WARPS;
+  if (global_warp >= N) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+
+  for (int row = global_warp; row < N; row += total_warps) {
+    const uint16_t* wo_row = reinterpret_cast<const uint16_t*>(W_orig) + static_cast<int64_t>(row) * K;
+    const uint8_t* sm_row = W_sm + static_cast<int64_t>(row) * K;
+    const uint8_t* e4_row = W_e4 + static_cast<int64_t>(row) * (K >> 1);
+    const int k0 = lane * 16;
+    uint4 sm_cur = (k0 < K) ? ld_w_v4(sm_row + k0) : uint4{};
+    uint2 e4_cur = (k0 < K) ? ld_w_v2(e4_row + (k0 >> 1)) : uint2{};
+    if (row == global_warp) pdl_wait();
+
+    float acc = 0.0f;
+    for (int k = k0; k < K; k += 512) {
+      const int k_next = k + 512;
+      uint4 sm_nxt = (k_next < K) ? ld_w_v4(sm_row + k_next) : uint4{};
+      uint2 e4_nxt = (k_next < K) ? ld_w_v2(e4_row + (k_next >> 1)) : uint2{};
+      u32x8 xv = ld_x_v8(A + k);
+      u32x8 w_cur = bf12_unpack_16_exact(sm_cur, e4_cur, base_pair, wo_row + k, true);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        float2 wf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w_cur.v[i]));
+        float2 xf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.v[i]));
+        acc = fmaf(wf.x, xf.x, acc);
+        acc = fmaf(wf.y, xf.y, acc);
+      }
+      sm_cur = sm_nxt;
+      e4_cur = e4_nxt;
+    }
+    if (row + total_warps >= N) pdl_launch_dependents();
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+    if (lane == 0) {
+      C[row] = __float2bfloat16_rn(acc);
+    }
+  }
+}
+
+}  // namespace
+
+// --- Derive kernels for BF12 packing (only 2 tiny kernels, zero outlier tables!) ---
+// Grid: [1, 1, 1], Block: [256, 1, 1]
+extern "C" __global__ void kern_bf12_find_base(
+    const __nv_bfloat16* __restrict__ W,
+    uint32_t* __restrict__ meta,
+    int N, int K) {
+  __shared__ uint32_t s_hist[256];
+  const int tid = threadIdx.x;
+  s_hist[tid] = 0u;
+  __syncthreads();
+
+  const int64_t total = static_cast<int64_t>(N) * K;
+  const int64_t stride = (total > 4000000LL) ? (total / 2000000LL) : 1LL;
+  const uint16_t* Wu = reinterpret_cast<const uint16_t*>(W);
+  for (int64_t i = static_cast<int64_t>(tid) * stride; i < total; i += 256LL * stride) {
+    uint32_t e = (Wu[i] >> 7) & 0xFFu;
+    atomicAdd(&s_hist[e], 1u);
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    uint32_t best_base = 109u;
+    uint32_t best_cnt = 0u;
+    for (uint32_t b = 0u; b <= 241u; ++b) {
+      uint32_t s = 0u;
+      for (uint32_t j = 0u; j < 15u; ++j) s += s_hist[b + j];
+      if (s > best_cnt) {
+        best_cnt = s;
+        best_base = b;
+      }
+    }
+    meta[0] = (best_base << 7) | (best_base << 23);
+    meta[1] = best_base;
+    meta[2] = 0u;
+    meta[3] = 0u;
+  }
+}
+
+// Single-pass packer: W -> W_sm[N, K] + W_e4[N, K/2] (escape writes idx=15).
+// Grid: [1088, 1, 1], Block: [256, 1, 1]
+extern "C" __global__ void kern_bf12_pack(
+    const __nv_bfloat16* __restrict__ W,
+    const uint32_t* __restrict__ meta,
+    uint8_t* __restrict__ W_sm,
+    uint8_t* __restrict__ W_e4,
+    int N, int K) {
+  const int base = static_cast<int>(meta[1]);
+  const int tid = threadIdx.x;
+  const int half_k = K >> 1;
+  const uint16_t* Wu = reinterpret_cast<const uint16_t*>(W);
+
+  for (int r = blockIdx.x; r < N; r += gridDim.x) {
+    const int64_t row_off = static_cast<int64_t>(r) * K;
+    const int64_t e_off = static_cast<int64_t>(r) * half_k;
+    for (int pair = tid; pair < half_k; pair += blockDim.x) {
+      const int c0 = pair << 1;
+      const uint16_t u0 = Wu[row_off + c0];
+      const uint16_t u1 = Wu[row_off + c0 + 1];
+      int e0 = static_cast<int>((u0 >> 7) & 0xFFu) - base;
+      int e1 = static_cast<int>((u1 >> 7) & 0xFFu) - base;
+      uint8_t sm0 = static_cast<uint8_t>(((u0 >> 8) & 0x80u) | (u0 & 0x7Fu));
+      uint8_t sm1 = static_cast<uint8_t>(((u1 >> 8) & 0x80u) | (u1 & 0x7Fu));
+      if (e0 < 0 || e0 >= 15) { e0 = 15; sm0 = 0u; }
+      if (e1 < 0 || e1 >= 15) { e1 = 15; sm1 = 0u; }
+      W_sm[row_off + c0]     = sm0;
+      W_sm[row_off + c0 + 1] = sm1;
+      W_e4[e_off + pair]     = static_cast<uint8_t>(e0 | (e1 << 4));
+    }
+  }
+}
+
+// --- Compute entries for Fixed 12-bit Lossless BF16 (0-ULP exact!) ---
+extern "C" __global__ __launch_bounds__(256, 4) void kern_bf12_gemv_m1_sm120(
+    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* __restrict__ W_orig,
+    const uint8_t* __restrict__ W_sm,
+    const uint8_t* __restrict__ W_e4,
+    const uint32_t* __restrict__ meta,
+    __nv_bfloat16* __restrict__ C,
+    int M, int N, int K) {
+  run_bf12_gemv_m1_pdl(A, W_orig, W_sm, W_e4, meta, C, M, N, K);
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void kern_bf12_gemm_m8_sm120(
+    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* __restrict__ W_orig,
+    const uint8_t* __restrict__ W_sm,
+    const uint8_t* __restrict__ W_e4,
+    const uint32_t* __restrict__ meta,
+    __nv_bfloat16* __restrict__ C,
+    int M, int N, int K) {
+  run_bf12_mma_m8_pdl<false>(A, W_orig, W_sm, W_e4, meta, C, M, N, K);
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void kern_bf12_gemm_pair_m1_sm120(
+    const __nv_bfloat16* __restrict__ A0,
+    const __nv_bfloat16* __restrict__ W0_orig,
+    const uint8_t* __restrict__ W0_sm,
+    const uint8_t* __restrict__ W0_e4,
+    const uint32_t* __restrict__ meta0,
+    __nv_bfloat16* __restrict__ C0,
+    const __nv_bfloat16* __restrict__ A1,
+    const __nv_bfloat16* __restrict__ W1_orig,
+    const uint8_t* __restrict__ W1_sm,
+    const uint8_t* __restrict__ W1_e4,
+    const uint32_t* __restrict__ meta1,
+    __nv_bfloat16* __restrict__ C1,
+    int M, int N, int K) {
+  const bool s1 = (blockIdx.y != 0);
+  run_bf12_gemv_m1_pdl(
+      s1 ? A1 : A0, s1 ? W1_orig : W0_orig, s1 ? W1_sm : W0_sm, s1 ? W1_e4 : W0_e4,
+      s1 ? meta1 : meta0, s1 ? C1 : C0, M, N, K);
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void kern_bf12_gemm_pair_m8_sm120(
+    const __nv_bfloat16* __restrict__ A0,
+    const __nv_bfloat16* __restrict__ W0_orig,
+    const uint8_t* __restrict__ W0_sm,
+    const uint8_t* __restrict__ W0_e4,
+    const uint32_t* __restrict__ meta0,
+    __nv_bfloat16* __restrict__ C0,
+    const __nv_bfloat16* __restrict__ A1,
+    const __nv_bfloat16* __restrict__ W1_orig,
+    const uint8_t* __restrict__ W1_sm,
+    const uint8_t* __restrict__ W1_e4,
+    const uint32_t* __restrict__ meta1,
+    __nv_bfloat16* __restrict__ C1,
+    int M, int N, int K) {
+  const bool s1 = (blockIdx.y != 0);
+  run_bf12_mma_m8_pdl<false>(
+      s1 ? A1 : A0, s1 ? W1_orig : W0_orig, s1 ? W1_sm : W0_sm, s1 ? W1_e4 : W0_e4,
+      s1 ? meta1 : meta0, s1 ? C1 : C0, M, N, K);
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void kern_bf12_unembed_m8_f32_sm120(
+    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* __restrict__ W_orig,
+    const uint8_t* __restrict__ W_sm,
+    const uint8_t* __restrict__ W_e4,
+    const uint32_t* __restrict__ meta,
+    float* __restrict__ C,
+    int M, int N, int K) {
+  run_bf12_mma_m8_pdl<true>(A, W_orig, W_sm, W_e4, meta, C, M, N, K);
+}

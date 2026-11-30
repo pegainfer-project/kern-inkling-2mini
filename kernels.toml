@@ -86,14 +86,14 @@ includes = ["cutlass"]
 
 # M3 CUDA modules
 [kernels."sconv"]
-sha256 = "b6d6164150516639518837bba677902141d7983c33ee48271d42fcd1d58a8d40"
+sha256 = "969f47a7e231d0adc81673576d384484b568adab581049ef4768ec26149f13c7"
 milestone = "M3"
 source = "source/sconv.cu"
 flags = "plain"
 includes = []
 
 [kernels."attn_prologue"]
-sha256 = "5b988f5e30c0728124bbeebc5fef3b0721ad48ee2f8ff07094d55a7c7891809b"
+sha256 = "1f7765d43e1ff3a0608b6ff24cc5a648de33169ef930ed2bd7460fb95bcb728b"
 milestone = "M3"
 source = "source/attn_prologue.cu"
 flags = "plain"
@@ -107,14 +107,14 @@ flags = "plain"
 includes = []
 
 [kernels."rel_verify_sm120"]
-sha256 = "940308c8948ae4754bb6cb74f8467a69791f6ffee677fa2d3a5f9f54992f6b50"
+sha256 = "c77ea1d39eb9063e3175f3a8415a641ccc1f2b123d90b60874c7fa4faf76a6de"
 milestone = "M3"
 source = "source/rel_verify_sm120.cu"
 flags = "plain"
 includes = []
 
 [kernels."bf16_gemv_sm120"]
-sha256 = "56b24959179f41ac994e1b5eae750f98a36c1a70cc1551bc84f00367ca895957"
+sha256 = "49ca7fb8a86db942557c38c7a83d698338142023ea5d5f368a7e3a1b50367f18"
 milestone = "M3"
 source = "source/bf16_gemv_sm120.cu"
 flags = "plain"
@@ -129,21 +129,21 @@ flags = "plain"
 includes = []
 
 [kernels."spec_state_commit"]
-sha256 = "72f2d1cad76486542f31b2ac359a618be201a094c9547e904afd91cc59c42636"
+sha256 = "25fbd124f4e4eaa0f6f2b0bdcccc23a8e5ebefb436abe2467cd2f4c59b76f9db"
 milestone = "M4"
 source = "source/spec_state_commit.cu"
 flags = "plain"
 includes = []
 
 [kernels."spec_round"]
-sha256 = "94b5a1e774453ede5042eea08621b8d8fa38038373ac8b25d3db40d6da320f84"
+sha256 = "1976ffc8144fb7598bc6b834d1258969f30e53576182a3e75d7b3ad60358610d"
 milestone = "M4"
 source = "source/spec_round.cu"
 flags = "plain"
 includes = []
 
 [kernels."spec_markov_rows"]
-sha256 = "70e19f9202eab810da84b90f9d74c13a62051d5622fd2c123950292d2d4805c8"
+sha256 = "834c207e984d87b563adf3b474497e57813d8b6d08ab1046e4eee17e4c1d6c8e"
 milestone = "M4"
 source = "source/markov_rows.cu"
 flags = "plain"
@@ -157,7 +157,7 @@ flags = "plain"
 includes = []
 
 [kernels."spec_sampling"]
-sha256 = "f239c59142cfb568fe6ee4b789e5f24ab1d9582c1ee714886c2f605081cd3961"
+sha256 = "48635870d0d54937fa807f9c36b0c36701a9c29719c773cdcc29cbc1d9bc080b"
 milestone = "M4"
 source = "source/sampling.cu"
 flags = "plain"

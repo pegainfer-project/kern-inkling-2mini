@@ -397,6 +397,197 @@ def register_ops(
             },
         },
     )
+    # --- Fixed 12-bit Lossless BF16 Weight Compression ops (KERN_BF12=1, 0-ULP dual-layout fallback) ---
+    ops.setdefault(
+        "bf12_find_base",
+        {
+            "params": ["in buffer<bf16>", "out buffer<u32>", "i32", "i32"],
+            "impl": {
+                "launches": [{
+                    "module": "bf16_gemv_sm120",
+                    "entry": "kern_bf12_find_base",
+                    "grid": [1, 1, 1],
+                    "block": [256, 1, 1],
+                }]
+            },
+        },
+    )
+    ops.setdefault(
+        "bf12_pack",
+        {
+            "params": ["in buffer<bf16>", "in buffer<u32>", "out buffer<u8>", "out buffer<u8>", "i32", "i32"],
+            "impl": {
+                "launches": [{
+                    "module": "bf16_gemv_sm120",
+                    "entry": "kern_bf12_pack",
+                    "grid": [1088, 1, 1],
+                    "block": [256, 1, 1],
+                }]
+            },
+        },
+    )
+
+    bf12_params = [
+        "in buffer<bf16>", "in buffer<bf16>", "in buffer<u8>", "in buffer<u8>",
+        "in buffer<u32>", "out buffer<bf16>", "i32", "i32", "i32",
+    ]
+    bf12_args_orig = [
+        {"param": 0}, {"param": 1}, {"param": 5},
+        {"param": 6}, {"param": 7}, {"param": 8},
+    ]
+    ops.setdefault(
+        "m3_gemm_bf12",
+        {
+            "params": bf12_params,
+            "impl": {
+                "launches": [
+                    {
+                        "module": "bf16_gemv_sm120",
+                        "entry": "kern_bf12_gemv_m1_sm120",
+                        "grid": [1088, 1, 1],
+                        "block": [256, 1, 1],
+                        "pdl": True,
+                        "when": {"var": "tokens", "max": 1},
+                    },
+                    {
+                        "module": "bf16_gemv_sm120",
+                        "entry": "kern_bf12_gemm_m8_sm120",
+                        "grid": [1088, 1, 1],
+                        "block": [256, 1, 1],
+                        "pdl": True,
+                        "when": {"var": "tokens", "min": 2, "max": 8},
+                    },
+                    {
+                        "module": "bf16_gemv_sm120",
+                        "entry": "kern_bf16_gemm_m16_sm120",
+                        "params": gemm_params,
+                        "args": bf12_args_orig,
+                        "grid": [1088, 1, 1],
+                        "block": [256, 1, 1],
+                        "pdl": True,
+                        "when": {"var": "tokens", "min": 9, "max": 16},
+                    },
+                    {
+                        "module": "bf16_gemv_sm120",
+                        "entry": "kern_bf16_gemm_m32_sm120",
+                        "params": gemm_params,
+                        "args": bf12_args_orig,
+                        "grid": [1088, 1, 1],
+                        "block": [256, 1, 1],
+                        "pdl": True,
+                        "when": {"var": "tokens", "min": 17, "max": 32},
+                    },
+                    {
+                        "entry": "extern:cublaslt_bf16_tn",
+                        "params": gemm_params,
+                        "args": bf12_args_orig,
+                        "when": {"var": "tokens", "min": 33},
+                    },
+                ]
+            },
+        },
+    )
+
+    bf12_pair_params = [
+        "in buffer<bf16>", "in buffer<bf16>", "in buffer<u8>", "in buffer<u8>", "in buffer<u32>", "out buffer<bf16>",
+        "in buffer<bf16>", "in buffer<bf16>", "in buffer<u8>", "in buffer<u8>", "in buffer<u32>", "out buffer<bf16>",
+        "i32", "i32", "i32",
+    ]
+    bf12_pair_args_orig = [
+        {"param": 0}, {"param": 1}, {"param": 5},
+        {"param": 6}, {"param": 7}, {"param": 11},
+        {"param": 12}, {"param": 13}, {"param": 14},
+    ]
+    bf12_pair_cublas_0 = [{"param": 0}, {"param": 1}, {"param": 5}, {"param": 12}, {"param": 13}, {"param": 14}]
+    bf12_pair_cublas_1 = [{"param": 6}, {"param": 7}, {"param": 11}, {"param": 12}, {"param": 13}, {"param": 14}]
+    ops.setdefault(
+        "m3_gemm_bf12_pair",
+        {
+            "params": bf12_pair_params,
+            "impl": {
+                "launches": [
+                    {
+                        "module": "bf16_gemv_sm120",
+                        "entry": "kern_bf12_gemm_pair_m1_sm120",
+                        "grid": [128, 2, 1],
+                        "block": [256, 1, 1],
+                        "pdl": True,
+                        "when": {"var": "tokens", "max": 1},
+                    },
+                    {
+                        "module": "bf16_gemv_sm120",
+                        "entry": "kern_bf12_gemm_pair_m8_sm120",
+                        "grid": [128, 2, 1],
+                        "block": [256, 1, 1],
+                        "pdl": True,
+                        "when": {"var": "tokens", "min": 2, "max": 8},
+                    },
+                    {
+                        "module": "bf16_gemv_sm120",
+                        "entry": "kern_bf16_gemm_pair_m16_sm120",
+                        "params": pair_params,
+                        "args": bf12_pair_args_orig,
+                        "grid": [128, 2, 1],
+                        "block": [256, 1, 1],
+                        "pdl": True,
+                        "when": {"var": "tokens", "min": 9, "max": 16},
+                    },
+                    {
+                        "module": "bf16_gemv_sm120",
+                        "entry": "kern_bf16_gemm_pair_m32_sm120",
+                        "params": pair_params,
+                        "args": bf12_pair_args_orig,
+                        "grid": [128, 2, 1],
+                        "block": [256, 1, 1],
+                        "pdl": True,
+                        "when": {"var": "tokens", "min": 17, "max": 32},
+                    },
+                    {
+                        "entry": "extern:cublaslt_bf16_tn",
+                        "params": gemm_params,
+                        "args": bf12_pair_cublas_0,
+                        "when": {"var": "tokens", "min": 33},
+                    },
+                    {
+                        "entry": "extern:cublaslt_bf16_tn",
+                        "params": gemm_params,
+                        "args": bf12_pair_cublas_1,
+                        "when": {"var": "tokens", "min": 33},
+                    },
+                ]
+            },
+        },
+    )
+
+    unembed_bf12_params = [
+        "in buffer<bf16>", "in buffer<bf16>", "in buffer<u8>", "in buffer<u8>",
+        "in buffer<u32>", "out buffer<f32>", "i32", "i32", "i32",
+    ]
+    ops.setdefault(
+        "unembed_bf12_f32",
+        {
+            "params": unembed_bf12_params,
+            "impl": {
+                "launches": [
+                    {
+                        "module": "bf16_gemv_sm120",
+                        "entry": "kern_bf12_unembed_m8_f32_sm120",
+                        "grid": [2048, 1, 1],
+                        "block": [256, 1, 1],
+                        "pdl": True,
+                        "when": {"var": "tokens", "max": 8},
+                    },
+                    {
+                        "entry": "extern:cublas_bf16_tn_f32",
+                        "params": ["in buffer<bf16>", "in buffer<bf16>", "out buffer<f32>", "i32", "i32", "i32"],
+                        "args": [{"param": 0}, {"param": 1}, {"param": 5}, {"param": 6}, {"param": 7}, {"param": 8}],
+                        "when": {"var": "tokens", "min": 9},
+                    },
+                ]
+            },
+        },
+    )
+
     # Dual-stream small-N paired BF16 GEMM (N=32 dynamic sconv weight_proj; beats cuBLASLt through M=64).
     ops.setdefault(
         "m3_gemm_bf16_pair_dyn",
@@ -566,6 +757,31 @@ def register_ops(
                 ]
             },
         }
+        ops[f"sconv_static_{c_width}_verify_tree"] = {
+            "params": [
+                "in buffer<bf16>", "in buffer<bf16>", "in state", "in buffer<i32>", "in buffer<i64>",
+                "in buffer<i32>", "in buffer<i32>", "out buffer<bf16>", "out buffer<bf16>", "i32", "i64", "i64", "i32",
+            ],
+            "impl": {
+                "launches": [
+                    {
+                        "module": "sconv",
+                        "entry": "kern_sconv_static_verify_tree",
+                        "params": [
+                            "in buffer<bf16>", "in buffer<bf16>", "in state", "in buffer<i32>", "in buffer<i64>",
+                            "in buffer<i32>", "in buffer<i32>", "out buffer<bf16>", "out buffer<bf16>", "i32", "i32", "i64", "i64", "i32",
+                        ],
+                        "grid": ["tokens", grid_y, 1],
+                        "block": [128, 1, 1],
+                        "args": [
+                            {"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 4},
+                            {"param": 5}, {"param": 6}, {"param": 7}, {"param": 8}, _i32(c_width),
+                            {"param": 9}, {"param": 10}, {"param": 11}, {"param": 12},
+                        ],
+                    }
+                ]
+            },
+        }
         ops[f"sconv_prefill_commit_{c_width}"] = {
             "params": ["in buffer<bf16>", "inout state", "in buffer<i32>", "i32", "i32", "i64"],
             "impl": {
@@ -660,6 +876,33 @@ def register_ops(
             ]
         },
     }
+    ops["sconv_mlp_verify_tree"] = {
+        "params": [
+            "in buffer<bf16>", "in buffer<bf16>", "in state", "in buffer<i32>", "in buffer<i64>",
+            "in buffer<i32>", "in buffer<i32>", "out buffer<bf16>", "out buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>",
+            "i32", "i64", "i64", "i32", "i32",
+        ],
+        "impl": {
+            "launches": [
+                {
+                    "module": "sconv",
+                    "entry": "kern_sconv_static_mlp_verify_tree",
+                    "params": [
+                        "in buffer<bf16>", "in buffer<bf16>", "in state", "in buffer<i32>", "in buffer<i64>",
+                        "in buffer<i32>", "in buffer<i32>", "out buffer<bf16>", "out buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>",
+                        "i32", "i32", "i64", "i64", "i32", "i32",
+                    ],
+                    "grid": ["tokens", 3, 1],
+                    "block": [128, 1, 1],
+                    "args": [
+                        {"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 4},
+                        {"param": 5}, {"param": 6}, {"param": 7}, {"param": 8}, {"param": 9}, {"param": 10},
+                        _i32(2304), {"param": 11}, {"param": 12}, {"param": 13}, {"param": 14}, {"param": 15},
+                    ],
+                }
+            ]
+        },
+    }
 
     # Dynamic sconv (C=1024)
     ops["sconv_dynamic_prefill"] = {
@@ -723,6 +966,27 @@ def register_ops(
             ]
         },
     }
+    ops["sconv_dynamic_verify_tree"] = {
+        "params": [
+            "in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "in state", "in buffer<i32>",
+            "in buffer<i64>", "in buffer<i32>", "in buffer<i32>", "out buffer<bf16>", "out buffer<bf16>", "i32", "i64", "i64", "i32",
+        ],
+        "impl": {
+            "launches": [
+                {
+                    "module": "sconv",
+                    "entry": "kern_sconv_dynamic_verify_tree",
+                    "params": [
+                        "in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "in state", "in buffer<i32>",
+                        "in buffer<i64>", "in buffer<i32>", "in buffer<i32>", "out buffer<bf16>", "out buffer<bf16>",
+                        "i32", "i64", "i64", "i32",
+                    ],
+                    "grid": ["tokens", 1, 1],
+                    "block": [128, 1, 1],
+                }
+            ]
+        },
+    }
     ops["sconv_spec_commit_all"] = {
         "params": ["in buffer<bf16>", "inout state", "in buffer<i32>", "in buffer<i32>", "in buffer<i32>"],
         "impl": {
@@ -734,6 +998,21 @@ def register_ops(
                     "grid": ["seqs", NUM_VISITS, 3],
                     "block": [128, 1, 1],
                     "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 4}, _i32(max_seqs)],
+                }
+            ]
+        },
+    }
+    ops["sconv_spec_commit_all_tree"] = {
+        "params": ["in buffer<bf16>", "inout state", "in buffer<i32>", "in buffer<i32>", "in buffer<i32>", "in buffer<i32>"],
+        "impl": {
+            "launches": [
+                {
+                    "module": "sconv",
+                    "entry": "kern_sconv_spec_commit_all_tree",
+                    "params": ["in buffer<bf16>", "inout state", "in buffer<i32>", "in buffer<i32>", "in buffer<i32>", "in buffer<i32>", "i32"],
+                    "grid": ["seqs", NUM_VISITS, 3],
+                    "block": [128, 1, 1],
+                    "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 4}, {"param": 5}, _i32(max_seqs)],
                 }
             ]
         },
@@ -919,6 +1198,48 @@ def register_ops(
                     "grid": ["seqs", 40, 1],
                     "block": [256, 1, 1],
                     "args": [*[{"param": j} for j in range(7)], _i32(max_seqs)],
+                }
+            ]
+        },
+    }
+    ops["spec_swa_commit_tree"] = {
+        "params": [
+            "in buffer<fp8e4m3>", "in buffer<fp8e4m3>", "in buffer<i64>", "in buffer<i32>",
+            "in buffer<i32>", "in buffer<i32>", "in buffer<i32>", "inout state",
+        ],
+        "impl": {
+            "launches": [
+                {
+                    "module": "attn_prologue",
+                    "entry": "kern_spec_swa_commit_all_tree",
+                    "params": [
+                        "in buffer<fp8e4m3>", "in buffer<fp8e4m3>", "in buffer<i64>", "in buffer<i32>",
+                        "in buffer<i32>", "in buffer<i32>", "in buffer<i32>", "inout state", "i32",
+                    ],
+                    "grid": ["seqs", 40, 1],
+                    "block": [256, 1, 1],
+                    "args": [*[{"param": j} for j in range(8)], _i32(max_seqs)],
+                }
+            ]
+        },
+    }
+    ops["spec_full_kv_commit_all"] = {
+        "params": [
+            "in buffer<i64>", "in buffer<i32>", "in buffer<i32>", "in buffer<i32>",
+            "in buffer<i32>", "inout state",
+        ],
+        "impl": {
+            "launches": [
+                {
+                    "module": "attn_prologue",
+                    "entry": "kern_spec_full_kv_commit_all",
+                    "params": [
+                        "in buffer<i64>", "in buffer<i32>", "in buffer<i32>", "in buffer<i32>",
+                        "in buffer<i32>", "inout state", "i32",
+                    ],
+                    "grid": ["seqs", 8, 1],
+                    "block": [256, 1, 1],
+                    "args": [*[{"param": j} for j in range(6)], _i32(page_columns)],
                 }
             ]
         },
@@ -1168,6 +1489,65 @@ def register_ops(
         },
     }
 
+    full_verify_tree_if_params = full_if_params + ["in buffer<i32>", "in buffer<i64>"]
+    full_verify_tree_split_params = [
+        "in buffer<bf16>", "in state", "in buffer<bf16>",
+        "in buffer<i32>", "in buffer<i32>",
+        "in buffer<i32>", "in buffer<i64>",
+        "out buffer<f32>", "out buffer<f32>",
+        "i32", "i32", "f32", "f32", "i32",
+    ]
+    full_verify_tree_launches: list[dict[str, Any]] = []
+    for total_splits, when_cond in (
+        (41, {"var": "seqs", "max": 1}),
+        (40, {"var": "seqs", "min": 2}),
+    ):
+        full_verify_tree_launches.append(
+            {
+                "module": "rel_verify_sm120",
+                "entry": "kern_attn_full_verify_split_tree",
+                "params": full_verify_tree_split_params,
+                "grid": [total_splits, 8, 1],
+                "block": [128, 1, 1],
+                "pdl": True,
+                "args": [
+                    {"param": 0}, {"param": 1}, {"param": 2},
+                    {"param": 5}, {"param": 6},
+                    {"param": 13}, {"param": 14},
+                    {"scratch": "o_part"}, {"scratch": "lse_part"},
+                    {"param": 8}, _i32(page_columns), {"param": 11}, {"param": 12},
+                    _i32(total_splits),
+                ],
+                "when": when_cond,
+            }
+        )
+        full_verify_tree_launches.append(
+            {
+                "module": "rel_verify_sm120",
+                "entry": "kern_attn_verify_combine_dyn",
+                "params": full_verify_comb_dyn_params,
+                "grid": ["tokens", HEADS, 1],
+                "block": [32, 1, 1],
+                "args": [
+                    {"scratch": "o_part"}, {"scratch": "lse_part"},
+                    {"param": 3}, {"param": 4}, {"param": 6}, {"param": 7},
+                    {"param": 8}, {"param": 9}, {"param": 10}, _i32(total_splits),
+                ],
+                "pdl": True,
+                "when": when_cond,
+            }
+        )
+    ops["attn_full_verify_tree"] = {
+        "params": full_verify_tree_if_params,
+        "impl": {
+            "scratch": {
+                "o_part": {"dtype": "f32", "shape": [41, "tokens", HEADS, HEAD_DIM]},
+                "lse_part": {"dtype": "f32", "shape": [41, "tokens", HEADS]},
+            },
+            "launches": full_verify_tree_launches,
+        },
+    }
+
     # SWA ops (cur: prefill & verify; ring-only: decode1 & decode8)
     swa_cur_if_params = [
         "in buffer<bf16>", "in state", "in buffer<fp8e4m3>", "in buffer<fp8e4m3>",
@@ -1278,6 +1658,65 @@ def register_ops(
                 "lse_part": {"dtype": "f32", "shape": [9, "tokens", HEADS]},
             },
             "launches": swa_verify_launches,
+        },
+    }
+
+    swa_verify_tree_if_params = swa_cur_if_params + ["in buffer<i32>", "in buffer<i64>"]
+    swa_verify_tree_split_params = [
+        "in buffer<bf16>", "in state", "in buffer<fp8e4m3>", "in buffer<fp8e4m3>",
+        "in buffer<bf16>", "in buffer<i32>", "in buffer<i32>",
+        "in buffer<i32>", "in buffer<i64>",
+        "out buffer<f32>", "out buffer<f32>",
+        "i32", "f32", "f32", "i32", "i32",
+    ]
+    swa_verify_tree_launches: list[dict[str, Any]] = []
+    for num_splits, ring_splits, when_cond in (
+        (9, 8, {"var": "seqs", "max": 2}),
+        (5, 4, {"var": "seqs", "min": 3}),
+    ):
+        swa_verify_tree_launches.append(
+            {
+                "module": "rel_verify_sm120",
+                "entry": "kern_attn_swa_verify_split_tree",
+                "params": swa_verify_tree_split_params,
+                "grid": [num_splits, 8, "seqs"],
+                "block": [128, 1, 1],
+                "pdl": True,
+                "args": [
+                    {"param": 0}, {"param": 1}, {"param": 2}, {"param": 3},
+                    {"param": 4}, {"param": 7}, {"param": 8},
+                    {"param": 15}, {"param": 16},
+                    {"scratch": "o_part"}, {"scratch": "lse_part"},
+                    {"param": 10}, {"param": 13}, {"param": 14},
+                    _i32(num_splits), _i32(ring_splits),
+                ],
+                "when": when_cond,
+            }
+        )
+        swa_verify_tree_launches.append(
+            {
+                "module": "rel_verify_sm120",
+                "entry": f"kern_attn_verify_combine_s{num_splits}",
+                "params": combine_params,
+                "grid": ["tokens", HEADS, 1],
+                "block": [32, 1, 1],
+                "args": [
+                    {"scratch": "o_part"}, {"scratch": "lse_part"},
+                    {"param": 5}, {"param": 6}, {"param": 9},
+                    {"param": 10}, {"param": 11}, {"param": 12},
+                ],
+                "pdl": True,
+                "when": when_cond,
+            }
+        )
+    ops["attn_swa_verify_tree"] = {
+        "params": swa_verify_tree_if_params,
+        "impl": {
+            "scratch": {
+                "o_part": {"dtype": "f32", "shape": [9, "tokens", HEADS, HEAD_DIM]},
+                "lse_part": {"dtype": "f32", "shape": [9, "tokens", HEADS]},
+            },
+            "launches": swa_verify_tree_launches,
         },
     }
 
@@ -1404,6 +1843,7 @@ def emit_sconv_kv(
     positions_buf: str = "positions",
     valid_buf: str = "valid",
     lines_buf: str = "seq_state.lines",
+    tree_parent_buf: str | None = None,
 ) -> None:
     """Emit k_sconv and v_sconv calls for visit `visit_idx` (physical `phys_idx`)."""
     is_local = phys_idx not in FULL_LAYER_IDS
@@ -1448,11 +1888,18 @@ def emit_sconv_kv(
                     "args": [x_in, w_buf, _s("seq_state"), _b(lines_buf), _b(positions_buf), _b(valid_buf), out_buf, _i32(stride), _i64(stream_off)],
                 })
             elif mode == "round":
-                calls.append({
-                    "label": f"v{visit_idx}.{stream}_sconv.verify",
-                    "op": "sconv_static_1024_verify",
-                    "args": [x_in, w_buf, _s("seq_state"), _b(lines_buf), _b(positions_buf), _b(valid_buf), out_buf, _b("sconv.verify_raw"), _i32(stride), _i64(stream_off), _i64(raw_base), _i32(raw_col_off)],
-                })
+                if tree_parent_buf is not None:
+                    calls.append({
+                        "label": f"v{visit_idx}.{stream}_sconv.verify",
+                        "op": "sconv_static_1024_verify_tree",
+                        "args": [x_in, w_buf, _s("seq_state"), _b(lines_buf), _b(positions_buf), _b(valid_buf), _b(tree_parent_buf), out_buf, _b("sconv.verify_raw"), _i32(stride), _i64(stream_off), _i64(raw_base), _i32(raw_col_off)],
+                    })
+                else:
+                    calls.append({
+                        "label": f"v{visit_idx}.{stream}_sconv.verify",
+                        "op": "sconv_static_1024_verify",
+                        "args": [x_in, w_buf, _s("seq_state"), _b(lines_buf), _b(positions_buf), _b(valid_buf), out_buf, _b("sconv.verify_raw"), _i32(stride), _i64(stream_off), _i64(raw_base), _i32(raw_col_off)],
+                    })
         else:
             dyn_buf = _b(f"sconv.dyn_{stream}")
             w_static = _b(f"model.llm.layers.{phys_idx}.attn.{stream}_sconv.static_w")
@@ -1481,11 +1928,18 @@ def emit_sconv_kv(
                     "args": [x_in, w_static, dyn_buf, _s("seq_state"), _b(lines_buf), _b(positions_buf), _b(valid_buf), out_buf, _i32(stride), _i64(stream_off)],
                 })
             elif mode == "round":
-                calls.append({
-                    "label": f"v{visit_idx}.{stream}_sconv.verify",
-                    "op": "sconv_dynamic_verify",
-                    "args": [x_in, w_static, dyn_buf, _s("seq_state"), _b(lines_buf), _b(positions_buf), _b(valid_buf), out_buf, _b("sconv.verify_raw"), _i32(stride), _i64(stream_off), _i64(raw_base), _i32(raw_col_off)],
-                })
+                if tree_parent_buf is not None:
+                    calls.append({
+                        "label": f"v{visit_idx}.{stream}_sconv.verify",
+                        "op": "sconv_dynamic_verify_tree",
+                        "args": [x_in, w_static, dyn_buf, _s("seq_state"), _b(lines_buf), _b(positions_buf), _b(valid_buf), _b(tree_parent_buf), out_buf, _b("sconv.verify_raw"), _i32(stride), _i64(stream_off), _i64(raw_base), _i32(raw_col_off)],
+                    })
+                else:
+                    calls.append({
+                        "label": f"v{visit_idx}.{stream}_sconv.verify",
+                        "op": "sconv_dynamic_verify",
+                        "args": [x_in, w_static, dyn_buf, _s("seq_state"), _b(lines_buf), _b(positions_buf), _b(valid_buf), out_buf, _b("sconv.verify_raw"), _i32(stride), _i64(stream_off), _i64(raw_base), _i32(raw_col_off)],
+                    })
 
 
 def emit_sconv_attn(
@@ -1501,6 +1955,7 @@ def emit_sconv_attn(
     positions_buf: str = "positions",
     valid_buf: str = "valid",
     lines_buf: str = "seq_state.lines",
+    tree_parent_buf: str | None = None,
 ) -> None:
     """Emit attn_sconv call for visit `visit_idx` (physical `phys_idx`)."""
     w_buf = _b(f"model.llm.layers.{phys_idx}.attn_sconv.weight")
@@ -1524,11 +1979,18 @@ def emit_sconv_attn(
         })
     elif mode == "round":
         raw_base = visit_idx * max_seqs * 8 * SCONV_RAW_ROW_ELEMS
-        calls.append({
-            "label": f"v{visit_idx}.attn_sconv.verify",
-            "op": "sconv_static_2304_verify",
-            "args": [attn_proj_out, w_buf, _s("seq_state"), _b(lines_buf), _b(positions_buf), _b(valid_buf), attn_out, _b("sconv.verify_raw"), _i32(stride_x), _i64(stream_off), _i64(raw_base), _i32(SCONV_RAW_COL_OFFSETS["attn"])],
-        })
+        if tree_parent_buf is not None:
+            calls.append({
+                "label": f"v{visit_idx}.attn_sconv.verify",
+                "op": "sconv_static_2304_verify_tree",
+                "args": [attn_proj_out, w_buf, _s("seq_state"), _b(lines_buf), _b(positions_buf), _b(valid_buf), _b(tree_parent_buf), attn_out, _b("sconv.verify_raw"), _i32(stride_x), _i64(stream_off), _i64(raw_base), _i32(SCONV_RAW_COL_OFFSETS["attn"])],
+            })
+        else:
+            calls.append({
+                "label": f"v{visit_idx}.attn_sconv.verify",
+                "op": "sconv_static_2304_verify",
+                "args": [attn_proj_out, w_buf, _s("seq_state"), _b(lines_buf), _b(positions_buf), _b(valid_buf), attn_out, _b("sconv.verify_raw"), _i32(stride_x), _i64(stream_off), _i64(raw_base), _i32(SCONV_RAW_COL_OFFSETS["attn"])],
+            })
 
 
 def emit_sconv_mlp(
@@ -1546,6 +2008,7 @@ def emit_sconv_mlp(
     positions_buf: str = "positions",
     valid_buf: str = "valid",
     lines_buf: str = "seq_state.lines",
+    tree_parent_buf: str | None = None,
 ) -> None:
     """Emit mlp_sconv with fused (residual + addend) + y epilogue."""
     w_buf = _b(f"model.llm.layers.{phys_idx}.mlp_sconv.weight")
@@ -1572,11 +2035,18 @@ def emit_sconv_mlp(
         })
     elif mode == "round":
         raw_base = visit_idx * max_seqs * 8 * SCONV_RAW_ROW_ELEMS
-        calls.append({
-            "label": f"v{visit_idx}.mlp_sconv.verify",
-            "op": "sconv_mlp_verify",
-            "args": [moe_out, w_buf, _s("seq_state"), _b(lines_buf), _b(positions_buf), _b(valid_buf), out, _b("sconv.verify_raw"), res_arg, addend, _i32(stride_x), _i64(stream_off), _i64(raw_base), _i32(SCONV_RAW_COL_OFFSETS["mlp"]), _i32(has_res)],
-        })
+        if tree_parent_buf is not None:
+            calls.append({
+                "label": f"v{visit_idx}.mlp_sconv.verify",
+                "op": "sconv_mlp_verify_tree",
+                "args": [moe_out, w_buf, _s("seq_state"), _b(lines_buf), _b(positions_buf), _b(valid_buf), _b(tree_parent_buf), out, _b("sconv.verify_raw"), res_arg, addend, _i32(stride_x), _i64(stream_off), _i64(raw_base), _i32(SCONV_RAW_COL_OFFSETS["mlp"]), _i32(has_res)],
+            })
+        else:
+            calls.append({
+                "label": f"v{visit_idx}.mlp_sconv.verify",
+                "op": "sconv_mlp_verify",
+                "args": [moe_out, w_buf, _s("seq_state"), _b(lines_buf), _b(positions_buf), _b(valid_buf), out, _b("sconv.verify_raw"), res_arg, addend, _i32(stride_x), _i64(stream_off), _i64(raw_base), _i32(SCONV_RAW_COL_OFFSETS["mlp"]), _i32(has_res)],
+            })
 
 
 def emit_sconv_spec_commit(
@@ -1584,12 +2054,20 @@ def emit_sconv_spec_commit(
     accepted_buf: str = "spec.accepted",
     valid_buf: str = "valid",
     lines_buf: str = "seq_state.lines",
+    accepted_slots_buf: str | None = None,
 ) -> None:
-    calls.append({
-        "label": "sconv.spec_commit_all",
-        "op": "sconv_spec_commit_all",
-        "args": [_b("sconv.verify_raw"), _s("seq_state"), _b(lines_buf), _b(accepted_buf), _b(valid_buf)],
-    })
+    if accepted_slots_buf is not None:
+        calls.append({
+            "label": "sconv.spec_commit_all",
+            "op": "sconv_spec_commit_all_tree",
+            "args": [_b("sconv.verify_raw"), _s("seq_state"), _b(lines_buf), _b(accepted_buf), _b(accepted_slots_buf), _b(valid_buf)],
+        })
+    else:
+        calls.append({
+            "label": "sconv.spec_commit_all",
+            "op": "sconv_spec_commit_all",
+            "args": [_b("sconv.verify_raw"), _s("seq_state"), _b(lines_buf), _b(accepted_buf), _b(valid_buf)],
+        })
 
 
 def emit_swa_spec_commit(
@@ -1598,18 +2076,57 @@ def emit_swa_spec_commit(
     positions_buf: str = "positions",
     valid_buf: str = "valid",
     lines_buf: str = "seq_state.lines",
+    accepted_slots_buf: str | None = None,
+) -> None:
+    if accepted_slots_buf is not None:
+        calls.append({
+            "label": "swa.spec_commit_all",
+            "op": "spec_swa_commit_tree",
+            "args": [
+                _b("attn.verify_swa_k"),
+                _b("attn.verify_swa_v"),
+                _b(positions_buf),
+                _b(lines_buf),
+                _b(accepted_buf),
+                _b(accepted_slots_buf),
+                _b(valid_buf),
+                _s("seq_state"),
+            ],
+        })
+    else:
+        calls.append({
+            "label": "swa.spec_commit_all",
+            "op": "spec_swa_commit",
+            "args": [
+                _b("attn.verify_swa_k"),
+                _b("attn.verify_swa_v"),
+                _b(positions_buf),
+                _b(lines_buf),
+                _b(accepted_buf),
+                _b(valid_buf),
+                _s("seq_state"),
+            ],
+        })
+
+
+def emit_full_kv_spec_commit(
+    calls: list[dict[str, Any]],
+    accepted_buf: str = "accepted",
+    accepted_slots_buf: str = "d.accepted_slots",
+    positions_buf: str = "positions",
+    pages_buf: str = "pages",
+    valid_buf: str = "valid",
 ) -> None:
     calls.append({
-        "label": "swa.spec_commit_all",
-        "op": "spec_swa_commit",
+        "label": "full_kv.spec_commit_all",
+        "op": "spec_full_kv_commit_all",
         "args": [
-            _b("attn.verify_swa_k"),
-            _b("attn.verify_swa_v"),
             _b(positions_buf),
-            _b(lines_buf),
+            _b(pages_buf),
             _b(accepted_buf),
+            _b(accepted_slots_buf),
             _b(valid_buf),
-            _s("seq_state"),
+            _s("kv"),
         ],
     })
 
@@ -1641,6 +2158,8 @@ def emit_layer_calls(
     lengths_buf: str = "lengths",
     pages_buf: str = "pages",
     lines_buf: str = "seq_state.lines",
+    tree_depth_buf: str | None = None,
+    tree_mask_buf: str | None = None,
 ) -> None:
     """Emit attn_prologue + rel_attention (+ SWA prefill ring commit) for one visit."""
     is_local = phys_idx not in FULL_LAYER_IDS
@@ -1683,18 +2202,21 @@ def emit_layer_calls(
             if mode in ("decode", "decode_batch"):
                 attn_op = "attn_full_decode"
             elif mode == "round":
-                attn_op = "attn_full_verify"
+                attn_op = "attn_full_verify_tree" if tree_depth_buf is not None else "attn_full_verify"
             else:
                 raise ValueError(f"Unsupported mode: {mode}")
 
+        attn_args = [
+            _b("attn.q_clip"), kv_state_arg, _b("attn.rel_bias"), gate_buf, sink_buf,
+            _b(pages_buf), _b(lengths_buf), out_buf,
+            {"var": t_var}, _i32(stride_gate), _i32(stride_sink), _f32(sm_scale), _f32(v_scale),
+        ]
+        if mode == "round" and tree_depth_buf is not None:
+            attn_args.extend([_b(tree_depth_buf), _b(tree_mask_buf)])
         calls.append({
             "label": f"v{visit_idx}.rel_attention",
             "op": attn_op,
-            "args": [
-                _b("attn.q_clip"), kv_state_arg, _b("attn.rel_bias"), gate_buf, sink_buf,
-                _b(pages_buf), _b(lengths_buf), out_buf,
-                {"var": t_var}, _i32(stride_gate), _i32(stride_sink), _f32(sm_scale), _f32(v_scale),
-            ],
+            "args": attn_args,
         })
         return
 
@@ -1765,14 +2287,18 @@ def emit_layer_calls(
                 _i32(stride_q), _i32(stride_r), _i32(stride_k), _i32(stride_v),
             ],
         })
+        swa_attn_op = "attn_swa_verify_tree" if tree_depth_buf is not None else "attn_swa_verify"
+        swa_attn_args = [
+            _b("attn.q_clip"), swa_state_arg, k_slice, v_slice,
+            _b("attn.rel_bias"), gate_buf, sink_buf, _b(lines_buf), _b(lengths_buf), out_buf,
+            {"var": "tokens"}, _i32(stride_gate), _i32(stride_sink), _f32(sm_scale), _f32(v_scale),
+        ]
+        if tree_depth_buf is not None:
+            swa_attn_args.extend([_b(tree_depth_buf), _b(tree_mask_buf)])
         calls.append({
             "label": f"v{visit_idx}.rel_attention",
-            "op": "attn_swa_verify",
-            "args": [
-                _b("attn.q_clip"), swa_state_arg, k_slice, v_slice,
-                _b("attn.rel_bias"), gate_buf, sink_buf, _b(lines_buf), _b(lengths_buf), out_buf,
-                {"var": "tokens"}, _i32(stride_gate), _i32(stride_sink), _f32(sm_scale), _f32(v_scale),
-            ],
+            "op": swa_attn_op,
+            "args": swa_attn_args,
         })
 
 

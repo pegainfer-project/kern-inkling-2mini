@@ -195,6 +195,7 @@ __device__ __forceinline__ void cp_async_page_tile(
 }
 
 // Load Rel[q_start..q_start+7, kv_head*3..+2, d_align..d_align+71] into dst[24][72].
+template <bool kTree = false>
 __device__ __forceinline__ void cp_async_rel_tile(
     bf16 (&dst)[kM][kPRow],
     const bf16* __restrict__ Rel,
@@ -203,14 +204,16 @@ __device__ __forceinline__ void cp_async_rel_tile(
     int past,
     int k0,
     int tid,
-    bool full_interior) {
+    bool full_interior,
+    const int* s_tdep = nullptr) {
 #pragma unroll
   for (int idx = tid; idx < kM * 9; idx += kThreads) {
     const int m = idx / 9;
     const int chunk = idx - m * 9;
     const int tok = m / kGroup;
     const int head = kv_head * kGroup + (m - tok * kGroup);
-    const int d_lo = (past + tok) - (k0 + kBN - 1);
+    const int q_dep = kTree ? s_tdep[tok] : tok;
+    const int d_lo = (past + q_dep) - (k0 + kBN - 1);
     const int d_align = d_lo & ~7;
     const int d_c = d_align + (chunk << 3);
     const int64_t row_off = static_cast<int64_t>(q_start + tok) * (kHeads * kRelExtent)
@@ -416,7 +419,8 @@ struct SwaVerifySmem {
 // 1. SWA Verify Split-KV Attention Kernel (SM120, 3 CTAs/SM, PDL + ldmatrix)
 // Grid: [num_splits, 8 (kv_heads), seqs], Block: [128, 1, 1]
 // ---------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(kThreads, 3) kern_attn_swa_verify_split(
+template <bool kTree>
+__device__ __forceinline__ void attn_swa_verify_split_impl(
     const bf16* __restrict__ Q,
     const uint8_t* __restrict__ SeqState,
     const uint8_t* __restrict__ KCur,
@@ -424,6 +428,8 @@ extern "C" __global__ void __launch_bounds__(kThreads, 3) kern_attn_swa_verify_s
     const bf16* __restrict__ Rel,
     const int32_t* __restrict__ Lines,
     const int32_t* __restrict__ SeqLens,
+    const int32_t* __restrict__ TreeDepth,
+    const uint64_t* __restrict__ TreeMask,
     float* __restrict__ OPart,
     float* __restrict__ LsePart,
     int num_tokens,
@@ -487,6 +493,13 @@ extern "C" __global__ void __launch_bounds__(kThreads, 3) kern_attn_swa_verify_s
   }
 
   __shared__ SwaVerifySmem smem;
+  __shared__ int s_tdep[kQlen];
+  uint64_t tmask = 0ULL;
+  if constexpr (kTree) {
+    if (tid < kQlen) s_tdep[tid] = TreeDepth[q_start + tid];
+    tmask = TreeMask[req];
+    __syncthreads();
+  }
 
   const uint8_t* ring_k_base = SeqState
       + static_cast<int64_t>(line) * kSeqStateBytes
@@ -509,7 +522,7 @@ extern "C" __global__ void __launch_bounds__(kThreads, 3) kern_attn_swa_verify_s
 
   // Kick off Rel_0 cp.async in parallel with direct Q register load (zero smem_q, zero prologue sync!).
   if (tile_count > 0) {
-    cp_async_rel_tile(smem.rel, Rel, q_start, kv_head, past, k0_first, tid, full_first);
+    cp_async_rel_tile<kTree>(smem.rel, Rel, q_start, kv_head, past, k0_first, tid, full_first, s_tdep);
     cp_async_commit();
   }
 
@@ -568,8 +581,10 @@ extern "C" __global__ void __launch_bounds__(kThreads, 3) kern_attn_swa_verify_s
       const int m1 = m0 + 1;
       const int tok0 = m0 / kGroup;
       const int tok1 = m1 / kGroup;
-      const int sh0 = ((past + tok0) - (k0 + kBN - 1)) & 7;
-      const int sh1 = ((past + tok1) - (k0 + kBN - 1)) & 7;
+      const int qd0 = kTree ? s_tdep[tok0] : tok0;
+      const int qd1 = kTree ? s_tdep[tok1] : tok1;
+      const int sh0 = ((past + qd0) - (k0 + kBN - 1)) & 7;
+      const int sh1 = ((past + qd1) - (k0 + kBN - 1)) & 7;
 
       if (is_full_interior) {
         const float r00 = __bfloat162float(smem.rel[m0][rev0 + sh0]);
@@ -581,10 +596,10 @@ extern "C" __global__ void __launch_bounds__(kThreads, 3) kern_attn_swa_verify_s
         s[mt][2] = __fmaf_rn(s[mt][2], qk_scale, r10 * kLog2E);
         s[mt][3] = __fmaf_rn(s[mt][3], qk_scale, r11 * kLog2E);
       } else {
-        const int dist00 = (past + tok0) - k_abs0;
-        const int dist01 = (past + tok1) - k_abs0;
-        const int dist10 = (past + tok0) - k_abs1;
-        const int dist11 = (past + tok1) - k_abs1;
+        const int dist00 = (past + qd0) - k_abs0;
+        const int dist01 = (past + qd1) - k_abs0;
+        const int dist10 = (past + qd0) - k_abs1;
+        const int dist11 = (past + qd1) - k_abs1;
         const bool v00 = (k_abs0 >= 0) && (k_abs0 < past) && (dist00 >= 0) && (dist00 < kWindow);
         const bool v01 = (k_abs0 >= 0) && (k_abs0 < past) && (dist01 >= 0) && (dist01 < kWindow);
         const bool v10 = (k_abs1 >= 0) && (k_abs1 < past) && (dist10 >= 0) && (dist10 < kWindow);
@@ -642,7 +657,7 @@ extern "C" __global__ void __launch_bounds__(kThreads, 3) kern_attn_swa_verify_s
       const int k0_nxt = k_min + (tile_start + it + 1) * kBN;
       const bool full_nxt = (k0_nxt + kBN <= past) && (past + 7 - k0_nxt < kWindow);
       cp_async_ring_tile<false>(smem.k[nxt], ring_k_base, k0_nxt, past, tid, full_nxt);
-      cp_async_rel_tile(smem.rel, Rel, q_start, kv_head, past, k0_nxt, tid, full_nxt);
+      cp_async_rel_tile<kTree>(smem.rel, Rel, q_start, kv_head, past, k0_nxt, tid, full_nxt, s_tdep);
       cp_async_commit();
       if (it > 0) cp_async_wait<1>();
     } else if (it > 0) {
@@ -711,10 +726,12 @@ extern "C" __global__ void __launch_bounds__(kThreads, 3) kern_attn_swa_verify_s
       for (int mt = 0; mt < 3; ++mt) {
         const int m0 = mt * 8 + tig * 2;
         const int m1 = m0 + 1;
-        const int d0 = (m0 / kGroup) - gid;
-        const int d1 = (m1 / kGroup) - gid;
-        const bool v0 = k_ok && (d0 >= 0);
-        const bool v1 = k_ok && (d1 >= 0);
+        const int tok0 = m0 / kGroup;
+        const int tok1 = m1 / kGroup;
+        const int d0 = kTree ? (s_tdep[tok0] - s_tdep[gid]) : (tok0 - gid);
+        const int d1 = kTree ? (s_tdep[tok1] - s_tdep[gid]) : (tok1 - gid);
+        const bool v0 = k_ok && (kTree ? (((tmask >> (tok0 * 8 + gid)) & 1ULL) != 0ULL) : (d0 >= 0));
+        const bool v1 = k_ok && (kTree ? (((tmask >> (tok1 * 8 + gid)) & 1ULL) != 0ULL) : (d1 >= 0));
         const float r0 = v0 ? __bfloat162float(smem.rel[m0][d0]) : 0.0f;
         const float r1 = v1 ? __bfloat162float(smem.rel[m1][d1]) : 0.0f;
         const float s0 = v0 ? __fmaf_rn(s[mt][0], qk_scale, r0 * kLog2E) : kNegInf;
@@ -821,18 +838,63 @@ extern "C" __global__ void __launch_bounds__(kThreads, 3) kern_attn_swa_verify_s
   }
 }
 
+extern "C" __global__ void __launch_bounds__(kThreads, 3) kern_attn_swa_verify_split(
+    const bf16* __restrict__ Q,
+    const uint8_t* __restrict__ SeqState,
+    const uint8_t* __restrict__ KCur,
+    const uint8_t* __restrict__ VCur,
+    const bf16* __restrict__ Rel,
+    const int32_t* __restrict__ Lines,
+    const int32_t* __restrict__ SeqLens,
+    float* __restrict__ OPart,
+    float* __restrict__ LsePart,
+    int num_tokens,
+    float sm_scale,
+    float v_scale,
+    int num_splits,
+    int ring_splits) {
+  attn_swa_verify_split_impl<false>(
+      Q, SeqState, KCur, VCur, Rel, Lines, SeqLens, nullptr, nullptr,
+      OPart, LsePart, num_tokens, sm_scale, v_scale, num_splits, ring_splits);
+}
+
+extern "C" __global__ void __launch_bounds__(kThreads, 3) kern_attn_swa_verify_split_tree(
+    const bf16* __restrict__ Q,
+    const uint8_t* __restrict__ SeqState,
+    const uint8_t* __restrict__ KCur,
+    const uint8_t* __restrict__ VCur,
+    const bf16* __restrict__ Rel,
+    const int32_t* __restrict__ Lines,
+    const int32_t* __restrict__ SeqLens,
+    const int32_t* __restrict__ TreeDepth,
+    const uint64_t* __restrict__ TreeMask,
+    float* __restrict__ OPart,
+    float* __restrict__ LsePart,
+    int num_tokens,
+    float sm_scale,
+    float v_scale,
+    int num_splits,
+    int ring_splits) {
+  attn_swa_verify_split_impl<true>(
+      Q, SeqState, KCur, VCur, Rel, Lines, SeqLens, TreeDepth, TreeMask,
+      OPart, LsePart, num_tokens, sm_scale, v_scale, num_splits, ring_splits);
+}
+
 // ---------------------------------------------------------------------------
 // 2. Full Attention Verify Dynamic Split-KV Kernel (SM120, 3 CTAs/SM, PDL + ldmatrix)
 // Grid: [total_splits, 8 (kv_heads), 1], Block: [128, 1, 1]
 // Proportionally allocates total_splits (41 for seqs==1, 40 for seqs>=2) across
 // active sequences in proportion to page count (eliminating uneven-KV stragglers!).
 // ---------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(kThreads, 3) kern_attn_full_verify_split(
+template <bool kTree>
+__device__ __forceinline__ void attn_full_verify_split_impl(
     const bf16* __restrict__ Q,
     const uint8_t* __restrict__ KVState,
     const bf16* __restrict__ Rel,
     const int32_t* __restrict__ BlockTable,
     const int32_t* __restrict__ SeqLens,
+    const int32_t* __restrict__ TreeDepth,
+    const uint64_t* __restrict__ TreeMask,
     float* __restrict__ OPart,
     float* __restrict__ LsePart,
     int num_tokens,
@@ -889,6 +951,14 @@ extern "C" __global__ void __launch_bounds__(kThreads, 3) kern_attn_full_verify_
   const int q_start = req * kQlen;
   const int seqlen_k = SeqLens[req];
 
+  __shared__ int s_tdep[kQlen];
+  uint64_t tmask = 0ULL;
+  if constexpr (kTree) {
+    if (tid < kQlen) s_tdep[tid] = TreeDepth[q_start + tid];
+    tmask = TreeMask[req];
+    __syncthreads();
+  }
+
   const int base_pages = (num_splits > 0) ? (n_pages / num_splits) : 0;
   const int rem_pages = (num_splits > 0) ? (n_pages % num_splits) : 0;
   const int page_start = split * base_pages + (split < rem_pages ? split : rem_pages);
@@ -930,7 +1000,7 @@ extern "C" __global__ void __launch_bounds__(kThreads, 3) kern_attn_full_verify_
 
   if (bulk_count == 0) {
     cp_async_page_tile<false, false>(smem.k[0], KVState, kv_head, cur_page, tail_start << 6, seqlen_k, tid, false);
-    cp_async_rel_tile(smem.rel, Rel, q_start, kv_head, past, tail_start << 6, tid, false);
+    cp_async_rel_tile<kTree>(smem.rel, Rel, q_start, kv_head, past, tail_start << 6, tid, false, s_tdep);
     cp_async_commit();
   }
 
@@ -1033,7 +1103,7 @@ extern "C" __global__ void __launch_bounds__(kThreads, 3) kern_attn_full_verify_
     } else if (tail_count > 0) {
       cur_page = bt[tail_start];
       cp_async_page_tile<false, false>(smem.k[0], KVState, kv_head, cur_page, tail_start << 6, seqlen_k, tid, false);
-      cp_async_rel_tile(smem.rel, Rel, q_start, kv_head, past, tail_start << 6, tid, false);
+      cp_async_rel_tile<kTree>(smem.rel, Rel, q_start, kv_head, past, tail_start << 6, tid, false, s_tdep);
       cp_async_commit();
       if (it > 0) cp_async_wait<1>();
     } else if (it > 0) {
@@ -1095,22 +1165,44 @@ extern "C" __global__ void __launch_bounds__(kThreads, 3) kern_attn_full_verify_
       const int m1 = m0 + 1;
       const int tok0 = m0 / kGroup;
       const int tok1 = m1 / kGroup;
-      const int sh0 = ((past + tok0) - (k0 + kBN - 1)) & 7;
-      const int sh1 = ((past + tok1) - (k0 + kBN - 1)) & 7;
+      const int qd0 = kTree ? s_tdep[tok0] : tok0;
+      const int qd1 = kTree ? s_tdep[tok1] : tok1;
+      const int sh0 = ((past + qd0) - (k0 + kBN - 1)) & 7;
+      const int sh1 = ((past + qd1) - (k0 + kBN - 1)) & 7;
 
-      const int dist00 = (past + tok0) - k_abs0;
-      const int dist01 = (past + tok1) - k_abs0;
-      const int dist10 = (past + tok0) - k_abs1;
-      const int dist11 = (past + tok1) - k_abs1;
-      const bool v00 = kv_ok0 && (dist00 >= 0);
-      const bool v01 = kv_ok0 && (dist01 >= 0);
-      const bool v10 = kv_ok1 && (dist10 >= 0);
-      const bool v11 = kv_ok1 && (dist11 >= 0);
+      if constexpr (!kTree) {
+        const int dist00 = (past + tok0) - k_abs0;
+        const int dist01 = (past + tok1) - k_abs0;
+        const int dist10 = (past + tok0) - k_abs1;
+        const int dist11 = (past + tok1) - k_abs1;
+        const bool v00 = kv_ok0 && (dist00 >= 0);
+        const bool v01 = kv_ok0 && (dist01 >= 0);
+        const bool v10 = kv_ok1 && (dist10 >= 0);
+        const bool v11 = kv_ok1 && (dist11 >= 0);
 
-      s[mt][0] = v00 ? __fmaf_rn(s[mt][0], qk_scale, __bfloat162float(smem.rel[m0][rev0 + sh0]) * kLog2E) : kNegInf;
-      s[mt][1] = v01 ? __fmaf_rn(s[mt][1], qk_scale, __bfloat162float(smem.rel[m1][rev0 + sh1]) * kLog2E) : kNegInf;
-      s[mt][2] = v10 ? __fmaf_rn(s[mt][2], qk_scale, __bfloat162float(smem.rel[m0][rev1 + sh0]) * kLog2E) : kNegInf;
-      s[mt][3] = v11 ? __fmaf_rn(s[mt][3], qk_scale, __bfloat162float(smem.rel[m1][rev1 + sh1]) * kLog2E) : kNegInf;
+        s[mt][0] = v00 ? __fmaf_rn(s[mt][0], qk_scale, __bfloat162float(smem.rel[m0][rev0 + sh0]) * kLog2E) : kNegInf;
+        s[mt][1] = v01 ? __fmaf_rn(s[mt][1], qk_scale, __bfloat162float(smem.rel[m1][rev0 + sh1]) * kLog2E) : kNegInf;
+        s[mt][2] = v10 ? __fmaf_rn(s[mt][2], qk_scale, __bfloat162float(smem.rel[m0][rev1 + sh0]) * kLog2E) : kNegInf;
+        s[mt][3] = v11 ? __fmaf_rn(s[mt][3], qk_scale, __bfloat162float(smem.rel[m1][rev1 + sh1]) * kLog2E) : kNegInf;
+      } else {
+        const int h0 = kv_head * kGroup + (m0 - tok0 * kGroup);
+        const int h1 = kv_head * kGroup + (m1 - tok1 * kGroup);
+        auto eval_tree_key = [&](float dot, bool kv_ok, int k_abs, int tok, int qd, int head, int m_idx, int rev, int sh) -> float {
+          if (!kv_ok) return kNegInf;
+          if (k_abs < past) {
+            return __fmaf_rn(dot, qk_scale, __bfloat162float(smem.rel[m_idx][rev + sh]) * kLog2E);
+          }
+          const int col = k_abs - past;
+          if (((tmask >> (tok * 8 + col)) & 1ULL) == 0ULL) return kNegInf;
+          const int dist = qd - s_tdep[col];
+          const int64_t rel_off = (static_cast<int64_t>(q_start + tok) * kHeads + head) * kRelExtent + dist;
+          return __fmaf_rn(dot, qk_scale, __bfloat162float(Rel[rel_off]) * kLog2E);
+        };
+        s[mt][0] = eval_tree_key(s[mt][0], kv_ok0, k_abs0, tok0, qd0, h0, m0, rev0, sh0);
+        s[mt][1] = eval_tree_key(s[mt][1], kv_ok0, k_abs0, tok1, qd1, h1, m1, rev0, sh1);
+        s[mt][2] = eval_tree_key(s[mt][2], kv_ok1, k_abs1, tok0, qd0, h0, m0, rev1, sh0);
+        s[mt][3] = eval_tree_key(s[mt][3], kv_ok1, k_abs1, tok1, qd1, h1, m1, rev1, sh1);
+      }
 
       const float wm0 = col_reduce_max8(fmaxf(s[mt][0], s[mt][2]));
       const float wm1 = col_reduce_max8(fmaxf(s[mt][1], s[mt][3]));
@@ -1158,7 +1250,7 @@ extern "C" __global__ void __launch_bounds__(kThreads, 3) kern_attn_full_verify_
     if (it + 1 < tail_count) {
       cur_page = bt[p_idx + 1];
       cp_async_page_tile<false, false>(smem.k[nxt], KVState, kv_head, cur_page, (p_idx + 1) << 6, seqlen_k, tid, false);
-      cp_async_rel_tile(smem.rel, Rel, q_start, kv_head, past, (p_idx + 1) << 6, tid, false);
+      cp_async_rel_tile<kTree>(smem.rel, Rel, q_start, kv_head, past, (p_idx + 1) << 6, tid, false, s_tdep);
       cp_async_commit();
       cp_async_wait<1>();
     } else {
@@ -1234,6 +1326,44 @@ extern "C" __global__ void __launch_bounds__(kThreads, 3) kern_attn_full_verify_
     *reinterpret_cast<float4*>(OPart + part * kHeadDim + d4) =
         *reinterpret_cast<const float4*>(&smem_o[m][d4]);
   }
+}
+
+extern "C" __global__ void __launch_bounds__(kThreads, 3) kern_attn_full_verify_split(
+    const bf16* __restrict__ Q,
+    const uint8_t* __restrict__ KVState,
+    const bf16* __restrict__ Rel,
+    const int32_t* __restrict__ BlockTable,
+    const int32_t* __restrict__ SeqLens,
+    float* __restrict__ OPart,
+    float* __restrict__ LsePart,
+    int num_tokens,
+    int table_width,
+    float sm_scale,
+    float v_scale,
+    int total_splits) {
+  attn_full_verify_split_impl<false>(
+      Q, KVState, Rel, BlockTable, SeqLens, nullptr, nullptr,
+      OPart, LsePart, num_tokens, table_width, sm_scale, v_scale, total_splits);
+}
+
+extern "C" __global__ void __launch_bounds__(kThreads, 3) kern_attn_full_verify_split_tree(
+    const bf16* __restrict__ Q,
+    const uint8_t* __restrict__ KVState,
+    const bf16* __restrict__ Rel,
+    const int32_t* __restrict__ BlockTable,
+    const int32_t* __restrict__ SeqLens,
+    const int32_t* __restrict__ TreeDepth,
+    const uint64_t* __restrict__ TreeMask,
+    float* __restrict__ OPart,
+    float* __restrict__ LsePart,
+    int num_tokens,
+    int table_width,
+    float sm_scale,
+    float v_scale,
+    int total_splits) {
+  attn_full_verify_split_impl<true>(
+      Q, KVState, Rel, BlockTable, SeqLens, TreeDepth, TreeMask,
+      OPart, LsePart, num_tokens, table_width, sm_scale, v_scale, total_splits);
 }
 
 // ---------------------------------------------------------------------------

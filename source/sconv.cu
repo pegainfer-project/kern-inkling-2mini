@@ -857,3 +857,317 @@ extern "C" __global__ void __launch_bounds__(kThreads) kern_sconv_spec_commit_al
     }
   }
 }
+
+// ---------------------------------------------------------------------------
+// 7. Tree-Aware Verify & Commit (M=8 dynamic tree, bit-identical on chain)
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ void resolve_tree_ancestors(
+    const int* __restrict__ tree_parent,
+    int seq,
+    int r,
+    int (&anc)[4],
+    int (&hidx)[4]) {
+  anc[0] = r;
+  hidx[0] = 3;
+  int cur = r;
+  int h = 3;
+#pragma unroll
+  for (int lag = 1; lag < 4; ++lag) {
+    if (cur >= 0) {
+      cur = tree_parent[(seq << 3) + cur];
+      if (cur < 0) --h;
+    } else {
+      --h;
+    }
+    anc[lag] = cur;
+    hidx[lag] = h;
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(kThreads) kern_sconv_static_verify_tree(
+    const bf16* __restrict__ x,
+    const bf16* __restrict__ w,
+    const void* __restrict__ seq_state,
+    const int* __restrict__ lines,
+    const int64_t* __restrict__ pos,
+    const int* __restrict__ valid,
+    const int* __restrict__ tree_parent,
+    bf16* __restrict__ out,
+    bf16* __restrict__ verify_raw,
+    int C,
+    int stride_x,
+    int64_t visit_stream_off,
+    int64_t visit_raw_base,
+    int stream_raw_col_off) {
+  const int row = blockIdx.x;
+  const int col = (blockIdx.y * kThreads + threadIdx.x) * kVec;
+  if (col >= C) return;
+
+  const int seq = row >> 3;
+  const int r = row & 7;
+  const int bos = seq << 3;
+  const int line = lines[seq];
+  const int vflag = valid[row];
+
+  int anc[4], hidx[4];
+  resolve_tree_ancestors(tree_parent, seq, r, anc, hidx);
+
+  float wt[4][kVec];
+  if (line > 0 && vflag != 0) load_static_w8(w, col, wt);
+  const int64_t p = pos[row];
+  const bf16* hist = (line > 0)
+      ? reinterpret_cast<const bf16*>(static_cast<const char*>(seq_state) + (int64_t)line * kSeqStateBytes + visit_stream_off)
+      : nullptr;
+
+  Vec8 hist_taps[4];
+#pragma unroll
+  for (int lag = 1; lag < 4; ++lag) {
+    if (hist != nullptr && vflag != 0 && (p - lag >= 0) && (anc[lag] < 0)) {
+      hist_taps[lag].load(hist + (int64_t)hidx[lag] * C + col);
+    } else {
+      hist_taps[lag].zero();
+    }
+  }
+
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+
+  if (line <= 0 || vflag == 0) {
+    Vec8 z;
+    z.zero();
+    z.store(out + (int64_t)row * C + col);
+    return;
+  }
+
+  Vec8 taps[4];
+  taps[0].load(x + (int64_t)row * stride_x + col);
+  taps[0].store(verify_raw + visit_raw_base + (int64_t)row * kVerifyRawRowElems + stream_raw_col_off + col);
+#pragma unroll
+  for (int lag = 1; lag < 4; ++lag) {
+    if (p - lag < 0) {
+      taps[lag].zero();
+    } else if (anc[lag] >= 0) {
+      taps[lag].load(x + (int64_t)(bos + anc[lag]) * stride_x + col);
+    } else {
+      taps[lag] = hist_taps[lag];
+    }
+  }
+
+  float y[kVec];
+  eval_static_conv(taps[0], taps, wt, y);
+  Vec8 out_vec;
+  out_vec.set(y);
+  out_vec.store(out + (int64_t)row * C + col);
+}
+
+extern "C" __global__ void __launch_bounds__(kThreads) kern_sconv_static_mlp_verify_tree(
+    const bf16* __restrict__ x,
+    const bf16* __restrict__ w,
+    const void* __restrict__ seq_state,
+    const int* __restrict__ lines,
+    const int64_t* __restrict__ pos,
+    const int* __restrict__ valid,
+    const int* __restrict__ tree_parent,
+    bf16* __restrict__ out,
+    bf16* __restrict__ verify_raw,
+    const bf16* __restrict__ res,
+    const bf16* __restrict__ addend,
+    int C,
+    int stride_x,
+    int64_t visit_stream_off,
+    int64_t visit_raw_base,
+    int stream_raw_col_off,
+    int has_res) {
+  const int row = blockIdx.x;
+  const int col = (blockIdx.y * kThreads + threadIdx.x) * kVec;
+  if (col >= C) return;
+
+  const int seq = row >> 3;
+  const int r = row & 7;
+  const int bos = seq << 3;
+  const int line = lines[seq];
+  const int vflag = valid[row];
+
+  int anc[4], hidx[4];
+  resolve_tree_ancestors(tree_parent, seq, r, anc, hidx);
+
+  float wt[4][kVec];
+  if (line > 0 && vflag != 0) load_static_w8(w, col, wt);
+  const int64_t p = pos[row];
+  const bf16* hist = (line > 0)
+      ? reinterpret_cast<const bf16*>(static_cast<const char*>(seq_state) + (int64_t)line * kSeqStateBytes + visit_stream_off)
+      : nullptr;
+
+  Vec8 hist_taps[4];
+#pragma unroll
+  for (int lag = 1; lag < 4; ++lag) {
+    if (hist != nullptr && vflag != 0 && (p - lag >= 0) && (anc[lag] < 0)) {
+      hist_taps[lag].load(hist + (int64_t)hidx[lag] * C + col);
+    } else {
+      hist_taps[lag].zero();
+    }
+  }
+
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+
+  if (line <= 0 || vflag == 0) {
+    Vec8 z;
+    z.zero();
+    z.store(out + (int64_t)row * C + col);
+    return;
+  }
+
+  Vec8 taps[4];
+  taps[0].load(x + (int64_t)row * stride_x + col);
+  taps[0].store(verify_raw + visit_raw_base + (int64_t)row * kVerifyRawRowElems + stream_raw_col_off + col);
+#pragma unroll
+  for (int lag = 1; lag < 4; ++lag) {
+    if (p - lag < 0) {
+      taps[lag].zero();
+    } else if (anc[lag] >= 0) {
+      taps[lag].load(x + (int64_t)(bos + anc[lag]) * stride_x + col);
+    } else {
+      taps[lag] = hist_taps[lag];
+    }
+  }
+
+  float y[kVec];
+  eval_static_conv(taps[0], taps, wt, y);
+  Vec8 out_vec;
+  apply_mlp_epilogue(y, res, addend, (int64_t)row * C + col, has_res, out_vec);
+  out_vec.store(out + (int64_t)row * C + col);
+}
+
+extern "C" __global__ void __launch_bounds__(kThreads) kern_sconv_dynamic_verify_tree(
+    const bf16* __restrict__ x,
+    const bf16* __restrict__ static_w,
+    const bf16* __restrict__ dyn,
+    const void* __restrict__ seq_state,
+    const int* __restrict__ lines,
+    const int64_t* __restrict__ pos,
+    const int* __restrict__ valid,
+    const int* __restrict__ tree_parent,
+    bf16* __restrict__ out,
+    bf16* __restrict__ verify_raw,
+    int stride_x,
+    int64_t visit_stream_off,
+    int64_t visit_raw_base,
+    int stream_raw_col_off) {
+  constexpr int C = 1024;
+  const int row = blockIdx.x;
+  const int col = threadIdx.x * kVec;
+  if (col >= C) return;
+
+  const int seq = row >> 3;
+  const int r = row & 7;
+  const int bos = seq << 3;
+  const int line = lines[seq];
+  const int vflag = valid[row];
+  const int64_t p = pos[row];
+
+  int anc[4], hidx[4];
+  resolve_tree_ancestors(tree_parent, seq, r, anc, hidx);
+
+  const bf16* hist = (line > 0)
+      ? reinterpret_cast<const bf16*>(static_cast<const char*>(seq_state) + (int64_t)line * kSeqStateBytes + visit_stream_off)
+      : nullptr;
+
+  Vec8 hist_taps[4];
+#pragma unroll
+  for (int lag = 1; lag < 4; ++lag) {
+    if (hist != nullptr && vflag != 0 && (p - lag >= 0) && (anc[lag] < 0)) {
+      hist_taps[lag].load(hist + (int64_t)hidx[lag] * C + col);
+    } else {
+      hist_taps[lag].zero();
+    }
+  }
+
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+
+  if (line <= 0 || vflag == 0) {
+    Vec8 z;
+    z.zero();
+    z.store(out + (int64_t)row * C + col);
+    return;
+  }
+
+  float wt[4][kVec];
+  load_dynamic_w8(static_w, dyn, row, col, wt);
+
+  Vec8 taps[4];
+  taps[0].load(x + (int64_t)row * stride_x + col);
+  taps[0].store(verify_raw + visit_raw_base + (int64_t)row * kVerifyRawRowElems + stream_raw_col_off + col);
+#pragma unroll
+  for (int lag = 1; lag < 4; ++lag) {
+    if (p - lag < 0) {
+      taps[lag].zero();
+    } else if (anc[lag] >= 0) {
+      taps[lag].load(x + (int64_t)(bos + anc[lag]) * stride_x + col);
+    } else {
+      taps[lag] = hist_taps[lag];
+    }
+  }
+
+  float y[kVec];
+  eval_dynamic_conv(taps[0], taps, wt, y);
+  Vec8 out_vec;
+  out_vec.set(y);
+  out_vec.store(out + (int64_t)row * C + col);
+}
+
+extern "C" __global__ void __launch_bounds__(kThreads) kern_sconv_spec_commit_all_tree(
+    const bf16* __restrict__ verify_raw,
+    void* __restrict__ seq_state,
+    const int* __restrict__ lines,
+    const int* __restrict__ accepted,
+    const int* __restrict__ accepted_slots,
+    const int* __restrict__ valid,
+    int max_seqs) {
+  const int seq = blockIdx.x;
+  const int visit = blockIdx.y;
+  const int col = (blockIdx.z * kThreads + threadIdx.x) * kVec;
+
+  const int line = lines[seq];
+  int nacc = accepted[seq];
+  const int vflag = valid[seq << 3];
+  if (line <= 0 || nacc <= 0 || vflag == 0) return;
+  if (nacc > 8) nacc = 8;
+
+  constexpr int kWidths[4] = {1024, 1024, 2304, 2304};
+  constexpr int64_t kHistOff[4] = {0LL, 6144LL, 12288LL, 26112LL};
+  constexpr int kRawOff[4] = {0, 1024, 2048, 4352};
+
+  char* visit_state = static_cast<char*>(seq_state)
+      + (int64_t)line * kSeqStateBytes
+      + (int64_t)visit * kSconvVisitBytes;
+  const int64_t visit_raw_base = (int64_t)visit * max_seqs * 8 * kVerifyRawRowElems;
+
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+
+#pragma unroll
+  for (int s = 0; s < 4; ++s) {
+    const int C = kWidths[s];
+    if (col < C) {
+      bf16* hist = reinterpret_cast<bf16*>(visit_state + kHistOff[s]);
+      Vec8 v[3];
+#pragma unroll
+      for (int j = 0; j < 3; ++j) {
+        const int src_r = nacc - 3 + j;
+        if (src_r < 0) {
+          v[j].load(hist + (int64_t)(src_r + 3) * C + col);
+        } else {
+          const int slot = accepted_slots[(seq << 3) + src_r];
+          const int row = (seq << 3) + slot;
+          v[j].load(verify_raw + visit_raw_base + (int64_t)row * kVerifyRawRowElems + kRawOff[s] + col);
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < 3; ++j) {
+        v[j].store(hist + (int64_t)j * C + col);
+      }
+    }
+  }
+}

@@ -300,6 +300,61 @@ extern "C" __global__ void spec_sampling(
   row_lengths[row] = lengths[seq] - (block_size - 1) + j;
 }
 
+// Tree-aware sampling expansion: uses tree_depth[row] for exact per-token Philox offset.
+// Grid: [seqs, 1, 1], Block: [32, 1, 1]
+extern "C" __global__ void spec_sampling_tree(
+    const float* __restrict__ temperature,
+    const int* __restrict__ top_k,
+    const float* __restrict__ top_p,
+    const float* __restrict__ min_p,
+    const long long* __restrict__ seed,
+    const int* __restrict__ lengths,
+    const int* __restrict__ tree_depth,
+    float* __restrict__ row_temperature,
+    int* __restrict__ row_top_k,
+    float* __restrict__ row_top_p,
+    float* __restrict__ row_min_p,
+    long long* __restrict__ row_seed,
+    int* __restrict__ row_lengths,
+    int block_size) {
+  const int seq = blockIdx.x;
+  const int j = threadIdx.x;
+  if (j >= block_size) return;
+  const int row = seq * block_size + j;
+  row_temperature[row] = temperature[seq];
+  row_top_k[row] = top_k[seq];
+  row_top_p[row] = top_p[seq];
+  row_min_p[row] = min_p[seq];
+  row_seed[row] = seed[seq];
+  row_lengths[row] = lengths[seq] - (block_size - 1) + tree_depth[row];
+}
+
+// In-place compaction of aux_hidden taps [seqs*8, tap_elems] along strictly increasing accepted_slots.
+// Chain mode has slot == j for all j -> 100% no-op.
+// Grid: [seqs, 1, 1], Block: [256, 1, 1]
+extern "C" __global__ void kern_compact_taps_tree(
+    B* __restrict__ taps,
+    const int* __restrict__ accepted,
+    const int* __restrict__ accepted_slots,
+    int tap_elems) {
+  const int seq = blockIdx.x;
+  int nacc = accepted[seq];
+  if (nacc <= 1) return;
+  if (nacc > 8) nacc = 8;
+  const int base = seq << 3;
+  const int n4 = tap_elems >> 3;
+  for (int j = 0; j < nacc; ++j) {
+    const int src_slot = accepted_slots[base + j];
+    if (src_slot == j) continue;
+    const uint4* src = reinterpret_cast<const uint4*>(taps + static_cast<long long>(base + src_slot) * tap_elems);
+    uint4* dst = reinterpret_cast<uint4*>(taps + static_cast<long long>(base + j) * tap_elems);
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+      dst[i] = src[i];
+    }
+    __syncthreads();
+  }
+}
+
 extern "C" __global__ void spec_zeros_bf16(B* __restrict__ dst, int n) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) dst[i] = __float2bfloat16_rn(0.0f);

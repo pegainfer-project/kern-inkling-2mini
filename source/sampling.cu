@@ -489,3 +489,377 @@ extern "C" __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK) void kern_verify_
   output[bx] = sampled_id;
   valid[bx] = true;
 }
+
+// ---------------------------------------------------------------------------
+// Top-16 Lossless Tree Rejection Sampling (KERN_REJ_MODE=top16_tree):
+// 1. kern_verify_minp_renorm_f32: exact in-place min_p filter & renormalization
+//    on probs[row, 0..d-1] (0 DRAM traffic when raw_temp <= 0 or min_p <= 0).
+// 2. kern_verify_tree_reject_and_sample_f32:
+//    - Greedy (raw_temp <= 0): 100% bit-identical to kern_spec_tree_match.
+//    - Stochastic (raw_temp > 0): exact SpecInfer/Sequoia without-replacement
+//      tree rejection sampling against Top-16 truncated draft q_top16 using
+//      O(16) register-resident FP64 residual tracking (inv_outside_scale trick)
+//      + single-row 1024-thread categorical draw at the terminal node.
+// ---------------------------------------------------------------------------
+
+__device__ static __forceinline__ double rej_philox_u01(
+    uint64_t key64, uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3) {
+  constexpr uint32_t kM0 = 0xD2511F53u;
+  constexpr uint32_t kM1 = 0xCD9E8D57u;
+  constexpr uint32_t kW0 = 0x9E3779B9u;
+  constexpr uint32_t kW1 = 0xBB67AE85u;
+  uint4 ctr = make_uint4(c0, c1, c2, c3);
+  uint2 key = make_uint2(static_cast<uint32_t>(key64), static_cast<uint32_t>(key64 >> 32));
+#pragma unroll
+  for (int r = 0; r < 10; ++r) {
+    uint32_t hi0 = __umulhi(kM0, ctr.x);
+    uint32_t lo0 = kM0 * ctr.x;
+    uint32_t hi1 = __umulhi(kM1, ctr.z);
+    uint32_t lo1 = kM1 * ctr.z;
+    ctr = make_uint4(hi1 ^ ctr.y ^ key.x, lo1, hi0 ^ ctr.w ^ key.y, lo0);
+    key.x += kW0;
+    key.y += kW1;
+  }
+  return (static_cast<double>(ctr.x) + 0.5) * (1.0 / 4294967296.0);
+}
+
+extern "C" __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK) void kern_verify_minp_renorm_f32(
+    float* probs, const float* __restrict__ min_p_arr, uint32_t d,
+    const float* __restrict__ raw_temperature) {
+  const uint32_t bx = blockIdx.x, tx = threadIdx.x;
+  if (raw_temperature[bx] <= 0.0f) return;
+  const float p = min_p_arr[bx];
+  if (p <= 0.0f) return;
+
+  extern __shared__ __align__(
+      alignof(fs::RenormTempStorage<BLOCK, fs::REDUCE_ALGO>)) uint8_t smem_minp[];
+  auto& temp_storage =
+      reinterpret_cast<fs::RenormTempStorage<BLOCK, fs::REDUCE_ALGO>&>(smem_minp);
+
+  float max_val = fs::GetMaxValue<VEC, BLOCK, fs::REDUCE_ALGO,
+                                  fs::RenormTempStorage<BLOCK, fs::REDUCE_ALGO>>(
+      probs, bx, d, temp_storage);
+  const float pivot = max_val * p;
+
+  flashinfer::vec_t<float, VEC> probs_vec;
+  float thread_sum = 0.0f;
+#pragma unroll 2
+  for (uint32_t i = 0; i < flashinfer::ceil_div(d, BLOCK * VEC); ++i) {
+    probs_vec.fill(0.0f);
+    if ((i * BLOCK + tx) * VEC < d) {
+      probs_vec.cast_load(probs + static_cast<size_t>(bx) * d + (i * BLOCK + tx) * VEC);
+    }
+#pragma unroll
+    for (uint32_t j = 0; j < VEC; ++j) {
+      thread_sum += (probs_vec[j] >= pivot) ? probs_vec[j] : 0.0f;
+    }
+  }
+  float total = cub::BlockReduce<float, BLOCK, fs::REDUCE_ALGO>(temp_storage.block_prim.reduce)
+                    .Sum(thread_sum);
+  if (tx == 0) temp_storage.max_val = total;
+  __syncthreads();
+  total = temp_storage.max_val;
+  if (!(total > 1e-12f)) return;
+  const float inv_total = 1.0f / total;
+
+#pragma unroll 2
+  for (uint32_t i = 0; i < flashinfer::ceil_div(d, BLOCK * VEC); ++i) {
+    probs_vec.fill(0.0f);
+    if ((i * BLOCK + tx) * VEC < d) {
+      probs_vec.cast_load(probs + static_cast<size_t>(bx) * d + (i * BLOCK + tx) * VEC);
+    }
+#pragma unroll
+    for (uint32_t j = 0; j < VEC; ++j) {
+      probs_vec[j] = (probs_vec[j] >= pivot) ? (probs_vec[j] * inv_total) : 0.0f;
+    }
+    if ((i * BLOCK + tx) * VEC < d) {
+      probs_vec.cast_store(probs + static_cast<size_t>(bx) * d + (i * BLOCK + tx) * VEC);
+    }
+  }
+}
+
+// Grid: [seqs, 1, 1], Block: [1024, 1, 1], shared_mem: sizes["minp"]
+extern "C" __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK) void kern_verify_tree_reject_and_sample_f32(
+    float* probs,                                // [seqs * 8, d]
+    const long long* __restrict__ verify_ids,    // [seqs * 8]
+    const int* __restrict__ tree_parent,         // [seqs, 8]
+    const int* __restrict__ tree_q_ids,          // [seqs, 8, 16]
+    const float* __restrict__ tree_q_probs,      // [seqs, 8, 16]
+    const long long* __restrict__ greedy,        // [seqs * 8]
+    const float* __restrict__ raw_temperature,   // [seqs * 8]
+    const long long* __restrict__ seed_arr,      // [seqs * 8]
+    const uint64_t* __restrict__ offset_arr,     // [seqs * 8]
+    uint32_t d,
+    long long* __restrict__ verify_tokens,       // [seqs, 8]
+    int* __restrict__ accepted,                  // [seqs]
+    int* __restrict__ accepted_slots) {          // [seqs, 8]
+  const uint32_t seq = blockIdx.x;
+  const uint32_t tx = threadIdx.x;
+  const uint32_t base = seq << 3;
+
+  // Greedy path: 0 DRAM reads on probs, 100% bit-identical to kern_spec_tree_match.
+  if (raw_temperature[base] <= 0.0f) {
+    if (tx == 0) {
+      int cur = 0;
+      int nacc = 0;
+      while (nacc < 8) {
+        const long long tok = greedy[base + cur];
+        verify_tokens[base + nacc] = tok;
+        accepted_slots[base + nacc] = cur;
+        ++nacc;
+        int next_slot = -1;
+        for (int s = cur + 1; s < 8; ++s) {
+          if (tree_parent[base + s] == cur && verify_ids[base + s] == tok) {
+            next_slot = s;
+            break;
+          }
+        }
+        if (next_slot < 0) break;
+        cur = next_slot;
+      }
+      for (int j = nacc; j < 8; ++j) {
+        verify_tokens[base + j] = 0;
+        accepted_slots[base + j] = accepted_slots[base + nacc - 1];
+      }
+      accepted[seq] = nacc;
+    }
+    return;
+  }
+
+  extern __shared__ __align__(
+      alignof(fs::SamplingTempStorage<BLOCK, fs::SCAN_ALGO, fs::REDUCE_ALGO>))
+      uint8_t smem_sampling[];
+  auto& temp_storage =
+      reinterpret_cast<fs::SamplingTempStorage<BLOCK, fs::SCAN_ALGO, fs::REDUCE_ALGO>&>(
+          smem_sampling);
+
+  __shared__ int s_cur;
+  __shared__ int s_nacc;
+  __shared__ int s_bonus_tok;
+  __shared__ float s_draw_u;
+
+  if (tx == 0) {
+    int cur = 0;
+    int nacc = 0;
+    int bonus_tok = -1;
+    const uint64_t acc_seed = static_cast<uint64_t>(seed_arr[base]) ^ 0x5EEDBEEF12345678ULL;
+    const uint32_t acc_off = static_cast<uint32_t>(offset_arr[base]);
+
+    while (nacc < 7) {
+      int children[8];
+      int n_ch = 0;
+      for (int s = cur + 1; s < 8; ++s) {
+        if (tree_parent[base + s] == cur) {
+          children[n_ch++] = s;
+        }
+      }
+      if (n_ch == 0) {
+        // Leaf node: probs[base + cur] is unmodified Target p.
+        break;
+      }
+
+      float* p_row = probs + static_cast<size_t>(base + cur) * d;
+      const int q_base = (static_cast<int>(seq) * 8 + cur) * 16;
+
+      int q_id[16];
+      double q_work[16];
+      double p_loc[16];
+      double p_loc_sum = 0.0;
+      double q_rem_mass = 0.0;
+      for (int k = 0; k < 16; ++k) {
+        const int tid_k = tree_q_ids[q_base + k];
+        const double qk = static_cast<double>(tree_q_probs[q_base + k]);
+        if (tid_k >= 0 && static_cast<uint32_t>(tid_k) < d && qk > 0.0) {
+          q_id[k] = tid_k;
+          q_work[k] = qk;
+          double pk = static_cast<double>(p_row[tid_k]);
+          if (!(pk > 0.0)) pk = 0.0;
+          p_loc[k] = pk;
+          p_loc_sum += pk;
+          q_rem_mass += qk;
+        } else {
+          q_id[k] = -1;
+          q_work[k] = 0.0;
+          p_loc[k] = 0.0;
+        }
+      }
+
+      double outside_mass = 1.0 - p_loc_sum;
+      if (outside_mass < 0.0) outside_mass = 0.0;
+      double inv_outside_scale = 1.0;
+
+      int accepted_child = -1;
+      bool modified_p = false;
+      for (int j = 0; j < n_ch; ++j) {
+        const int c_slot = children[j];
+        const int c_tok = static_cast<int>(verify_ids[base + c_slot]);
+        int match_k = -1;
+        for (int k = 0; k < 16; ++k) {
+          if (q_id[k] == c_tok) {
+            match_k = k;
+            break;
+          }
+        }
+        if (match_k < 0 || q_rem_mass <= 1e-12 || q_work[match_k] <= 0.0) {
+          continue;
+        }
+
+        const double inv_q_rem = 1.0 / q_rem_mass;
+        const double q_x = q_work[match_k] * inv_q_rem;
+        const double p_x = p_loc[match_k];
+
+        const double u = rej_philox_u01(acc_seed, acc_off, static_cast<uint32_t>(cur),
+                                        static_cast<uint32_t>(j), seq);
+        if (u * q_x < p_x) {
+          accepted_child = c_slot;
+          break;
+        }
+
+        // Rejected child j: update residual p^(j+1) = norm(max(0, p^(j) - q^(j))) in O(16) registers.
+        double p_raw[16];
+        double inside_raw_sum = 0.0;
+        for (int k = 0; k < 16; ++k) {
+          const double qk_norm = q_work[k] * inv_q_rem;
+          double r = p_loc[k] - qk_norm;
+          if (r < 0.0) r = 0.0;
+          p_raw[k] = r;
+          inside_raw_sum += r;
+        }
+        const double Z = outside_mass + inside_raw_sum;
+
+        q_rem_mass -= q_work[match_k];
+        q_work[match_k] = 0.0;
+
+        if (Z > 1e-12) {
+          const double inv_Z = 1.0 / Z;
+          for (int k = 0; k < 16; ++k) {
+            p_loc[k] = p_raw[k] * inv_Z;
+          }
+          outside_mass *= inv_Z;
+          inv_outside_scale *= Z;
+          modified_p = true;
+        } else {
+          break;
+        }
+      }
+
+      if (accepted_child >= 0) {
+        verify_tokens[base + nacc] = verify_ids[base + accepted_child];
+        accepted_slots[base + nacc] = cur;
+        ++nacc;
+        cur = accepted_child;
+        continue;
+      }
+
+      // All children at `cur` rejected: sample residual token from p^(m+1).
+      if (modified_p) {
+        double p_loc_rem = 0.0;
+        for (int k = 0; k < 16; ++k) {
+          if (q_id[k] >= 0) p_loc_rem += p_loc[k];
+        }
+        if (outside_mass <= 1e-8 && p_loc_rem > 1e-6) {
+          // 100% of residual mass sits inside Top-16 -> draw directly in registers (0 DRAM scan!).
+          const double u_draw = rej_philox_u01(
+              static_cast<uint64_t>(seed_arr[base + cur]),
+              static_cast<uint32_t>(offset_arr[base + cur]),
+              static_cast<uint32_t>(cur), 0xCAFEBABEu, seq) * p_loc_rem;
+          double cdf = 0.0;
+          int chosen = -1;
+          int last_tok = -1;
+          for (int k = 0; k < 16; ++k) {
+            if (q_id[k] >= 0 && p_loc[k] > 0.0) {
+              last_tok = q_id[k];
+              cdf += p_loc[k];
+              if (chosen < 0 && cdf >= u_draw) chosen = q_id[k];
+            }
+          }
+          bonus_tok = (chosen >= 0) ? chosen : last_tok;
+        } else {
+          // Write only the 16 updated floats back to probs[base + cur]; outside tokens stay exact!
+          for (int k = 0; k < 16; ++k) {
+            if (q_id[k] >= 0) {
+              p_row[q_id[k]] = static_cast<float>(p_loc[k] * inv_outside_scale);
+            }
+          }
+        }
+      }
+      break;
+    }
+
+    s_cur = cur;
+    s_nacc = nacc;
+    s_bonus_tok = bonus_tok;
+  }
+  __syncthreads();
+
+  int final_tok = s_bonus_tok;
+  const uint32_t row_idx = base + static_cast<uint32_t>(s_cur);
+
+  if (final_tok < 0) {
+    // Single-row 1024-thread exact 2-pass categorical draw on probs[row_idx, 0..d-1].
+    flashinfer::vec_t<float, VEC> probs_vec;
+    float thread_sum = 0.0f;
+#pragma unroll 2
+    for (uint32_t i = 0; i < flashinfer::ceil_div(d, BLOCK * VEC); ++i) {
+      probs_vec.fill(0.0f);
+      if ((i * BLOCK + tx) * VEC < d) {
+        probs_vec.cast_load(probs + static_cast<size_t>(row_idx) * d + (i * BLOCK + tx) * VEC);
+      }
+#pragma unroll
+      for (uint32_t j = 0; j < VEC; ++j) {
+        thread_sum += (probs_vec[j] > 0.0f) ? probs_vec[j] : 0.0f;
+      }
+    }
+    const float total_sum =
+        cub::BlockReduce<float, BLOCK>(temp_storage.block_prim.reduce).Sum(thread_sum);
+    if (tx == 0) {
+      const double u01 = rej_philox_u01(
+          static_cast<uint64_t>(seed_arr[row_idx]),
+          static_cast<uint32_t>(offset_arr[row_idx]),
+          static_cast<uint32_t>(s_cur), 0xCAFEBABEu, seq);
+      s_draw_u = static_cast<float>(u01 * static_cast<double>(total_sum));
+      temp_storage.block_aggregate.value = total_sum;
+      temp_storage.sampled_id = d;
+      temp_storage.last_valid_id = -1;
+    }
+    __syncthreads();
+
+    const float q_sum = temp_storage.block_aggregate.value;
+    if (q_sum > 0.0f) {
+      const float u = s_draw_u;
+      float aggregate = 0.0f;
+      int last_valid_index = -1;
+#pragma unroll 2
+      for (uint32_t i = 0; i < flashinfer::ceil_div(d, BLOCK * VEC); ++i) {
+        probs_vec.fill(0.0f);
+        if ((i * BLOCK + tx) * VEC < d) {
+          probs_vec.cast_load(probs + static_cast<size_t>(row_idx) * d + (i * BLOCK + tx) * VEC);
+        }
+        fs::DeviceSamplingFromProb<VEC, BLOCK, fs::SCAN_ALGO, fs::REDUCE_ALGO, true>(
+            i, d, [&](float x) { return x > 0.0f; }, u, probs_vec, aggregate, last_valid_index,
+            &temp_storage);
+        if (aggregate > u) break;
+      }
+      int sampled_id = temp_storage.sampled_id;
+      if (sampled_id == static_cast<int>(d)) {
+        sampled_id = (temp_storage.last_valid_id >= 0) ? temp_storage.last_valid_id
+                                                       : static_cast<int>(greedy[row_idx]);
+      }
+      final_tok = sampled_id;
+    } else {
+      final_tok = static_cast<int>(greedy[row_idx]);
+    }
+  }
+
+  if (tx == 0) {
+    int nacc = s_nacc;
+    verify_tokens[base + nacc] = static_cast<long long>(final_tok);
+    accepted_slots[base + nacc] = s_cur;
+    ++nacc;
+    for (int j = nacc; j < 8; ++j) {
+      verify_tokens[base + j] = 0;
+      accepted_slots[base + j] = accepted_slots[base + nacc - 1];
+    }
+    accepted[seq] = nacc;
+  }
+}
