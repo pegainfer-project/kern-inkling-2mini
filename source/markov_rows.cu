@@ -2,6 +2,7 @@
 // Adapted from kern/tools/kernels-src/markov_rows.cu for SM120.
 // Includes SM120 Tensor-Core fused Markov fold_proj + fold_bias + base_logits + softcap + vocab mask + argmax
 // with L2 eviction policy pinning (evict_last on first ~87 MiB of fold_weight, evict_first on tail & logits).
+#include "fp8_bf16.cuh"
 #include <cuda_bf16.h>
 #include <limits.h>
 #include <math.h>
@@ -314,7 +315,7 @@ constexpr int kSmemStrideFp8 = 80;  // 64 + 16 B padding: 16B aligned & zero ban
 
 __device__ static __forceinline__ uint32_t cvt_e4m3x2_to_bf16x2_mk(uint16_t raw) {
   uint32_t res;
-  asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(res) : "h"(raw));
+  res = kern_e4m3x2_to_bf16x2(raw);
   return res;
 }
 

@@ -15,6 +15,7 @@ import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from arch import ARCH, ARCH_DIR, TRITON_ARCH, TRITON_TARGET  # noqa: E402
 
 TARGET_LAYER_IDS = (5, 23, 41, 48)
 DSPARK_HIDDEN = 2304
@@ -124,7 +125,7 @@ def build_m4_kernels(
     from triton.compiler import ASTSource
 
     repo = Path(root) if root is not None else Path(__file__).resolve().parents[1]
-    out = repo / "build/sm_120"
+    out = repo / "build" / ARCH_DIR
     out.mkdir(parents=True, exist_ok=True)
     nvcc_bin = nvcc or shutil.which("nvcc")
     if not nvcc_bin:
@@ -165,7 +166,7 @@ def build_m4_kernels(
             "-O3",
             "-lineinfo",
             "-cubin",
-            "-arch=sm_120a",
+            f"-arch={ARCH}",
             *extra,
             f"source/{src_stem}.cu",
             "-o",
@@ -223,14 +224,14 @@ def build_m4_kernels(
         raise ValueError(f"Expected 4 sampling entries, got {entries}")
 
     spec_build = {
-        "architecture": "sm_120a",
+        "architecture": ARCH,
         "compiler": subprocess.check_output([nvcc_bin, "--version"], text=True),
         "modules": cu_built,
         "sampling": {"sizes": sampling_sizes, "entries": entries},
     }
     (out / "spec_build.json").write_text(json.dumps(spec_build, indent=2) + "\n")
 
-    # Triton AOT kernels: GPUTarget("cuda", 120, 32) (warp_size=32, NOT 120!)
+    # Triton AOT kernels: GPUTarget("cuda", TRITON_ARCH, 32) (warp_size=32, NOT 120!)
     dspark_py = _load_py_module(repo / "source/dspark_kernels.py")
     markov_py = _load_py_module(repo / "source/markov_head.py")
 
@@ -431,7 +432,7 @@ def build_m4_kernels(
         compile_opts.update(extra_opts)
         compiled = triton.compile(
             ASTSource(kernel, signature=sig, constexprs=constants, attrs=extra_attrs),
-            target=GPUTarget("cuda", 120, 32),
+            target=GPUTarget("cuda", TRITON_ARCH, 32),
             options=compile_opts,
         )
         if (
@@ -470,7 +471,7 @@ def build_m4_kernels(
             "abi_tail": ["i64", "i64"],
         }
 
-    dsl_report = {"triton": triton.__version__, "target": "cuda:120:32", "modules": dsl_records}
+    dsl_report = {"triton": triton.__version__, "target": TRITON_TARGET, "modules": dsl_records}
     (out / "dspark_dsl.json").write_text(json.dumps(dsl_report, indent=2) + "\n")
     return {"spec_build": spec_build, "dspark_dsl": dsl_report}
 
@@ -3490,7 +3491,7 @@ if __name__ == "__main__":
         )
     if args.verify_standalone:
         import tempfile
-        m = build_standalone_test_manifest(repo_root / "build/sm_120")
+        m = build_standalone_test_manifest(repo_root / "build" / ARCH_DIR)
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "model.json"
             p.write_text(json.dumps(m, indent=2))

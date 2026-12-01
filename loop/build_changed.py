@@ -13,6 +13,8 @@ import subprocess
 import sys
 import tomllib
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from arch import ARCH_DIR  # noqa: E402
 
 
 def file_sha256(path: Path) -> str:
@@ -42,8 +44,8 @@ def ensure_worktree_deps(tree: Path, main: Path) -> None:
         os.symlink(main_fi, fi)
 
     # Seed build/sm_120 from MAIN if missing in this worktree.
-    build_dir = tree / "build" / "sm_120"
-    main_build = main / "build" / "sm_120"
+    build_dir = tree / "build" / ARCH_DIR
+    main_build = main / "build" / ARCH_DIR
     if not (build_dir / "build.json").exists() and main_build.exists():
         build_dir.mkdir(parents=True, exist_ok=True)
         for item in main_build.iterdir():
@@ -76,7 +78,7 @@ def _match_variant_entry(variant_name: str, functions: dict) -> str:
 
 
 def refresh_moe_cutlass_probe(tree: Path, name: str, kcfg: dict, toml_cfg: dict, nvcc: str) -> None:
-    out = tree / "build" / "sm_120"
+    out = tree / "build" / ARCH_DIR
     src = tree / kcfg["source"]
     if "MOE_METADATA_PROBE" not in src.read_text():
         return
@@ -120,7 +122,7 @@ def refresh_moe_cutlass_probe(tree: Path, name: str, kcfg: dict, toml_cfg: dict,
 
 def sync_kernels_toml_shas(tree: Path, names: list[str]) -> None:
     toml_path = tree / "kernels.toml"
-    out = tree / "build" / "sm_120"
+    out = tree / "build" / ARCH_DIR
     text = toml_path.read_text()
     changed = False
     for name in names:
@@ -157,7 +159,7 @@ def main() -> None:
     main_dir = args.main.resolve()
     ensure_worktree_deps(tree, main_dir)
 
-    out = tree / "build" / "sm_120"
+    out = tree / "build" / ARCH_DIR
     out.mkdir(parents=True, exist_ok=True)
     toml_cfg = tomllib.loads((tree / "kernels.toml").read_text())
     kernels_cfg = toml_cfg.get("kernels", {})
@@ -244,7 +246,7 @@ def main() -> None:
                 sort_keys=True,
             )
             (out / f".{name}.cfgsha").write_text(hashlib.sha256(sig_str.encode()).hexdigest() + "\n")
-            if name in ("moe_nvfp4_sm120", "moe_mxfp8_sm120"):
+            if name in ("moe_nvfp4_sm100", "moe_mxfp8_sm100"):
                 refresh_moe_cutlass_probe(tree, name, k, toml_cfg, args.nvcc)
 
     # 3. Detect changed M3 Triton DSL (source/rel_attention.py, scripts/attn_build.py)

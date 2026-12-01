@@ -18,6 +18,7 @@
 //   3. kern_attn_verify_combine_dyn (4-warp float4 PDL dynamic split-KV combine + Gate + Sink)
 //      and kern_attn_verify_combine_s{4,5,8,9,10,16,17,20,32,41} (1-warp float4 PDL combine).
 
+#include "fp8_bf16.cuh"
 #include <cuda_bf16.h>
 #include <cstdint>
 #include <cmath>
@@ -78,7 +79,7 @@ __device__ __forceinline__ void cp_async_wait() {
 
 __device__ __forceinline__ uint32_t cvt_e4m3x2_to_bf16x2(uint16_t x) {
   uint32_t res;
-  asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(res) : "h"(x));
+  res = kern_e4m3x2_to_bf16x2(x);
   return res;
 }
 

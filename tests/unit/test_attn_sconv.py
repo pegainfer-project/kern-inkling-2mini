@@ -23,8 +23,9 @@ from unittest import mock
 import torch
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from arch import BUILD_DIR  # noqa: E402
 _WORKSPACE = ROOT.parent
-BUILD_DIR = ROOT / "build/sm_120"
 KERN_BIN = Path(os.environ.get("KERN_BIN", _WORKSPACE / "kern/target/release/kern"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
@@ -225,7 +226,7 @@ class TestM3ManifestCPU(unittest.TestCase):
         dsl = am.load_dsl(BUILD_DIR)
         self.assertEqual(set(dsl["modules"]), set(am.ATTN_DSL_MODULES))
         dsl_json_path = BUILD_DIR / "dsl.json"
-        self.assertTrue(dsl_json_path.exists(), "Missing build/sm_120/dsl.json")
+        self.assertTrue(dsl_json_path.exists(), f"Missing {BUILD_DIR}/dsl.json")
         dsl_json = json.loads(dsl_json_path.read_text())
 
         for mod in am.ATTN_DSL_MODULES:

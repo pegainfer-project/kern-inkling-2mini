@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SM120 state capture, embedding, verify vocab masking, sampling expansion,
 // and rollback-safe sconv / SWA / f_rnn commit kernels for DSpark MTP.
+#include "fp8_bf16.cuh"
 #include <cuda_bf16.h>
 #include <math.h>
 #include <stdint.h>
@@ -909,7 +910,7 @@ __device__ __forceinline__ uint4 ld_w_fp8_v4(const void* ptr) {
 
 __device__ __forceinline__ uint32_t cvt_e4m3x2_to_bf16x2(uint16_t raw) {
   uint32_t res;
-  asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(res) : "h"(raw));
+  res = kern_e4m3x2_to_bf16x2(raw);
   return res;
 }
 

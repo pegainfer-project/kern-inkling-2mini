@@ -21,6 +21,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from arch import BUILD_DIR, TRITON_TARGET  # noqa: E402
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import dspark_manifest as dm  # noqa: E402
@@ -29,7 +31,7 @@ _WORKSPACE = ROOT.parent
 KERN_BIN = Path(os.environ.get("KERN_BIN", _WORKSPACE / "kern/target/release/kern"))
 KERN_PY_DIR = Path(os.environ.get("KERN_PY_ROOT", _WORKSPACE / "kern/crates/kern-py/python"))
 LIB_KERN_SO = Path(os.environ.get("KERN_LIB_SO", _WORKSPACE / "kern/target/release/lib_kern.so"))
-KERNELS_DIR = ROOT / "build/sm_120"
+KERNELS_DIR = BUILD_DIR
 
 RUN_GPU = os.environ.get("KERN_RUN_GPU") == "1"
 
@@ -99,7 +101,7 @@ class TestDsparkCPU(unittest.TestCase):
         self.assertTrue(spec_path.exists(), f"Missing {spec_path}; run dspark_manifest.py --build")
 
         dsl = json.loads(dsl_path.read_text())
-        self.assertEqual(dsl["target"], "cuda:120:32")
+        self.assertEqual(dsl["target"], TRITON_TARGET)
         for name, info in dsl["modules"].items():
             self.assertTrue(name.startswith("dspark_"))
             cubin = KERNELS_DIR / info["source"]

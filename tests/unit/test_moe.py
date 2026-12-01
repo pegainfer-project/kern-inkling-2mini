@@ -22,7 +22,6 @@ import hashlib
 import importlib.util
 import json
 import os
-import shutil
 import struct
 import subprocess
 import sys
@@ -40,6 +39,8 @@ for _cu_lib in (
         ctypes.CDLL(_cu_lib, mode=ctypes.RTLD_GLOBAL)
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from arch import ARCH, BUILD_DIR  # noqa: E402
 sys.path.insert(0, str(ROOT / "scripts"))
 import moe_manifest as mm
 
@@ -47,9 +48,8 @@ _WORKSPACE = ROOT.parent
 KERN_BIN = Path(os.environ.get("KERN_BIN", _WORKSPACE / "kern/target/release/kern"))
 KERN_PY_ROOT = Path(os.environ.get("KERN_PY_ROOT", _WORKSPACE / "kern/crates/kern-py/python"))
 KERN_LIB_SO = Path(os.environ.get("KERN_LIB_SO", _WORKSPACE / "kern/target/release/lib_kern.so"))
-KERNELS_DIR = ROOT / "build" / "sm_120"
+KERNELS_DIR = BUILD_DIR
 WEIGHTS_DIR = Path(os.environ.get("KERN_WEIGHTS", _WORKSPACE / "weights/Inkling-2-Mini"))
-CUOBJDUMP = Path(os.environ.get("CUOBJDUMP", shutil.which("cuobjdump") or "/usr/local/cuda/bin/cuobjdump"))
 
 
 def _load_kern():
@@ -261,7 +261,7 @@ def _build_verify_manifest(max_tokens: int = 2048, max_seqs: int = 8) -> dict:
 
 
 class TestMoeCPU(unittest.TestCase):
-    def test_cubins_metadata_smem_and_no_tcgen05(self):
+    def test_cubins_metadata_and_smem(self):
         meta = mm.load_meta(KERNELS_DIR)
         for mod in mm.M2_MODULES:
             cubin = KERNELS_DIR / f"{mod}.cubin"
@@ -270,18 +270,15 @@ class TestMoeCPU(unittest.TestCase):
             self.assertTrue(js.exists(), f"Missing {js}")
             m = json.loads(js.read_text())
             self.assertEqual(m["sha256"], hashlib.sha256(cubin.read_bytes()).hexdigest())
-            self.assertEqual(m["architecture"], "sm_120a")
+            self.assertEqual(m["architecture"], ARCH)
             self.assertEqual(m["sha256"], meta["modules"][mod]["sha256"])
 
-            if CUOBJDUMP.exists():
-                sass = subprocess.check_output([str(CUOBJDUMP), "-sass", str(cubin)], text=True)
-                self.assertNotIn("tcgen05", sass.lower(), f"{mod}.cubin contains forbidden tcgen05")
-
-        for mod in ("moe_nvfp4_sm120", "moe_mxfp8_sm120"):
+        for mod in ("moe_nvfp4_sm100", "moe_mxfp8_sm100"):
             variants = meta["modules"][mod]["gemm_variants"]
-            for vname in ("n32", "n64"):
-                self.assertLessEqual(variants[vname]["shared_mem"], 101376)
-                self.assertEqual(variants[vname]["abi"]["size"], 2304)
+            self.assertEqual(sorted(variants), ["n128", "n256", "n64"])
+            for v in variants.values():
+                self.assertLessEqual(v["shared_mem"], 232448)
+                self.assertEqual(len(v["abi"]["tma_call_offsets"]), len(v["abi"]["tma_calls"]))
 
     def test_manifest_exports_and_kern_verify(self):
         for fn in ("register_modules", "register_buffers", "register_ops", "emit_derive_calls", "emit_moe_layer_calls"):

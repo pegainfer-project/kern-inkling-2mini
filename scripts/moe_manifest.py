@@ -11,10 +11,12 @@ Exports:
 from __future__ import annotations
 
 import hashlib
+import os
 import json
 import struct
 from pathlib import Path
 from typing import Any
+from arch import ARCH, BUILD_DIR  # noqa: E402
 
 HIDDEN_SIZE = 2304
 INTER_SIZE = 1152
@@ -36,8 +38,8 @@ M2_MODULES = (
     "moe_route",
     "moe_swiglu_quant",
     "moe_combine",
-    "moe_nvfp4_sm120",
-    "moe_mxfp8_sm120",
+    "moe_nvfp4_sm100",
+    "moe_mxfp8_sm100",
 )
 
 _b = lambda name, offset=0: {"buf": name, **({"offset": offset} if offset else {})}
@@ -71,7 +73,7 @@ def load_meta(kernels_dir: Path) -> dict[str, Any]:
             modules[name] = json.loads(p.read_text())
     if not modules:
         raise FileNotFoundError(f"No M2 metadata JSON found in {kernels_dir}")
-    return {"architecture": "sm_120a", "modules": modules}
+    return {"architecture": ARCH, "modules": modules}
 
 
 def register_modules(
@@ -86,9 +88,9 @@ def register_modules(
     if meta is None:
         meta = load_meta(kernels_dir)
     for name in M2_MODULES:
-        if name == "moe_nvfp4_sm120" and not include_nvfp4:
+        if name == "moe_nvfp4_sm100" and not include_nvfp4:
             continue
-        if name == "moe_mxfp8_sm120" and not include_mxfp8:
+        if name == "moe_mxfp8_sm100" and not include_mxfp8:
             continue
         cubin = kernels_dir / f"{name}.cubin"
         if not cubin.exists():
@@ -314,16 +316,38 @@ def register_buffers(
     return layer_weights
 
 
+# Op param each probe-captured descriptor is encoded over, in tma_calls order
+# (A, B, A fallback, B fallback, SFA, SFB, SFA fallback, SFB fallback, D). The kernel rewrites
+# address/dims/strides per group on device; the template only fixes format, box, swizzle, L2.
+TMA_CALL_PARAMS = (1, 1, 1, 1, 3, 3, 3, 3, 4)
+_TMA_DTYPE = {0: ("u8", 1), 1: ("u16", 2), 9: ("bf16", 2), 13: ("u4packed", 0.5)}
+_TMA_BYTES = {0: 0, 1: 32, 2: 64, 3: 128}
+_TMA_L2 = {0: 0, 1: 64, 2: 128, 3: 256}
+
+
+def _tensormap_template(call: dict[str, Any], param: int) -> dict[str, Any]:
+    dtype, elem_bytes = _TMA_DTYPE[call["format"]]
+    dims = [max(d, b) for d, b in zip(call["dims"], call["box"])]
+    strides = [int(dims[0] * elem_bytes)] if call["rank"] == 2 else list(call["strides"])
+    return {
+        "param": param,
+        "dtype": dtype,
+        "dims": dims,
+        "strides": strides,
+        "box": list(call["box"]),
+        "swizzle": _TMA_BYTES[call["swizzle"]],
+        "l2_promotion": _TMA_L2[call["l2"]],
+    }
+
+
 def _build_gemm_pack(
     variant: dict[str, Any],
     sm_count: int,
     is_nvfp4: bool,
 ) -> dict[str, Any]:
-    """Assemble `kern` Pack dict for SM120 CUTLASS NVFP4 or MXFP8 grouped GEMM."""
+    """Assemble `kern` Pack dict for the SM100 CUTLASS NVFP4 or MXFP8 ptr-array grouped GEMM."""
     abi = variant["abi"]
     off = abi["offsets"]
-    tile_m = int(variant.get("tile_m", 128))
-    tile_n = int(variant["tile_n"])
 
     # Patch sm_count into template byte image cleanly via structured fields
     fields: list[dict[str, Any]] = []
@@ -354,141 +378,8 @@ def _build_gemm_pack(
     add_field(off["hw_info_sm_count"], 4, i32=int(sm_count))
     add_field(off["scheduler_blocks_across_problem"], 8, i64=int(sm_count))
 
-    # 5 initial TMA descriptors (dims/strides overwritten on device per expert,
-    # while format, box, swizzle, l2_promotion are preserved from these templates).
-    if is_nvfp4:
-        m_sf_tiles = tile_m // 128
-        add_field(
-            off["tma_load_a"],
-            128,
-            tensormap={
-                "param": 1,  # B_weights (>= 150 MB)
-                "dtype": "u4packed",
-                "dims": [128, tile_m],
-                "strides": [64],
-                "box": [128, tile_m],
-                "swizzle": 64,
-                "l2_promotion": 128,
-            },
-        )
-        add_field(
-            off["tma_load_b"],
-            128,
-            tensormap={
-                "param": 1,
-                "dtype": "u4packed",
-                "dims": [128, tile_n],
-                "strides": [64],
-                "box": [128, tile_n],
-                "swizzle": 64,
-                "l2_promotion": 128,
-            },
-        )
-        add_field(
-            off["tma_load_sfa"],
-            128,
-            tensormap={
-                "param": 3,  # SFB_weights (>= 20 MB)
-                "dtype": "u16",
-                "dims": [256, 2, m_sf_tiles, 1],
-                "strides": [512 * m_sf_tiles, 512, 1024 * m_sf_tiles] if m_sf_tiles > 1 else [512, 1024, 1024],
-                "box": [256, 2, m_sf_tiles, 1],
-                "swizzle": 0,
-                "l2_promotion": 128,
-            },
-        )
-        add_field(
-            off["tma_load_sfb"],
-            128,
-            tensormap={
-                "param": 3,
-                "dtype": "u16",
-                "dims": [256, 2, m_sf_tiles, 1],
-                "strides": [512, 1024, 1024 * m_sf_tiles],
-                "box": [256, 2, 1, 1],
-                "swizzle": 0,
-                "l2_promotion": 128,
-            },
-        )
-        add_field(
-            off["tma_store_d"],
-            128,
-            tensormap={
-                "param": 4,  # D_out bf16 (>= 36,864 B at tokens=1)
-                "dtype": "bf16",
-                "dims": [tile_m, tile_n],
-                "strides": [tile_m * 2],
-                "box": [64, 32],
-                "swizzle": 128,
-                "l2_promotion": 128,
-            },
-        )
-    else:
-        add_field(
-            off["tma_load_a"],
-            128,
-            tensormap={
-                "param": 1,
-                "dtype": "u8",
-                "dims": [128, 128],
-                "strides": [128],
-                "box": [128, 128],
-                "swizzle": 128,
-                "l2_promotion": 128,
-            },
-        )
-        add_field(
-            off["tma_load_b"],
-            128,
-            tensormap={
-                "param": 1,
-                "dtype": "u8",
-                "dims": [128, tile_n],
-                "strides": [128],
-                "box": [128, tile_n],
-                "swizzle": 128,
-                "l2_promotion": 128,
-            },
-        )
-        add_field(
-            off["tma_load_sfa"],
-            128,
-            tensormap={
-                "param": 3,
-                "dtype": "u16",
-                "dims": [256, 1, 1, 1],
-                "strides": [512, 512, 512],
-                "box": [256, 1, 1, 1],
-                "swizzle": 0,
-                "l2_promotion": 128,
-            },
-        )
-        add_field(
-            off["tma_load_sfb"],
-            128,
-            tensormap={
-                "param": 3,
-                "dtype": "u16",
-                "dims": [256, 1, 1, 1],
-                "strides": [512, 512, 512],
-                "box": [256, 1, 1, 1],
-                "swizzle": 0,
-                "l2_promotion": 128,
-            },
-        )
-        add_field(
-            off["tma_store_d"],
-            128,
-            tensormap={
-                "param": 4,  # D_out (>= 36,864 B at tokens=1)
-                "dtype": "bf16",
-                "dims": [128, tile_n],
-                "strides": [256],
-                "box": [64, 32],
-                "swizzle": 128,
-                "l2_promotion": 128,
-            },
-        )
+    for at, call, param in zip(abi["tma_call_offsets"], abi["tma_calls"], TMA_CALL_PARAMS):
+        add_field(at, 128, tensormap=_tensormap_template(call, param))
 
     static_fields = [
         {"at": at, "u8": val}
@@ -541,8 +432,8 @@ def _register_gemm_op(
     variants = mod_meta["gemm_variants"]
     ref = variants["n64"]
     sz = ref["sizeof"]
-    epi_ws_bytes = int(ref["epi_ws_per_sm"]) * sm_count
-    main_ws_bytes = int(ref["main_ws_per_sm"]) * sm_count
+    epi_ws_bytes = max(int(v["epi_ws_per_sm"]) for v in variants.values()) * sm_count
+    main_ws_bytes = max(int(v["main_ws_per_sm"]) for v in variants.values()) * sm_count
 
     scratch = {
         "problem_sizes": {"dtype": "u8", "shape": [NUM_EXPERTS * int(sz["problem_shape"])]},
@@ -636,44 +527,15 @@ def _register_gemm_op(
             entry_launch["when"] = when
         return entry_launch
 
-    lowm_entry = "moe_nvfp4_gemm_lowm" if is_nvfp4 else "moe_mxfp8_gemm_lowm"
-    lowm_launch: dict[str, Any] = {
-        "module": mod_name,
-        "entry": lowm_entry,
-        "params": params,
-        "grid": [sm_count * 4, 1, 1],
-        "block": [128, 1, 1],
-        "pdl": True,
-        "args": [{"param": i} for i in range(len(params))],
-    }
-
-    if max_tokens <= 32:
-        ops[op_name] = {
-            "params": params,
-            "impl": {"launches": [lowm_launch]},
-        }
-        return
-
-    lowm_launch["when"] = {"var": token_axis, "max": 32}
-    launches[0]["when"] = {"var": token_axis, "min": 33}
-    launches.insert(0, lowm_launch)
-
-    if is_nvfp4 and "n128" in variants:
-        if max_tokens <= 256:
-            launches.append(gemm_launch("n32", {"var": token_axis, "min": 33}))
-        elif max_tokens <= 768:
-            launches.append(gemm_launch("n32", {"var": token_axis, "min": 33, "max": 256}))
-            launches.append(gemm_launch("n64", {"var": token_axis, "min": 257}))
-        else:
-            launches.append(gemm_launch("n32", {"var": token_axis, "min": 33, "max": 256}))
-            launches.append(gemm_launch("n64", {"var": token_axis, "min": 257, "max": 768}))
-            launches.append(gemm_launch("n128", {"var": token_axis, "min": 769}))
-    else:
-        if max_tokens <= 256:
-            launches.append(gemm_launch("n32", {"var": token_axis, "min": 33}))
-        else:
-            launches.append(gemm_launch("n32", {"var": token_axis, "min": 33, "max": 256}))
-            launches.append(gemm_launch("n64", {"var": token_axis, "min": 257}))
+    # Rows per expert ~= tokens * 8 / 128: N tile 64 up to 1K tokens, 128 up to 2K, 256 above.
+    bands = [("n64", None, 1024), ("n128", 1025, 2048), ("n256", 2049, None)]
+    if os.environ.get("MOE_FORCE_VARIANT"):
+        bands = [(os.environ["MOE_FORCE_VARIANT"], None, None)]
+    for vname, lo, hi in bands:
+        if lo is not None and lo > max_tokens:
+            break
+        when = {"var": token_axis, **({"min": lo} if lo else {}), **({"max": hi} if hi and hi < max_tokens else {})}
+        launches.append(gemm_launch(vname, when if len(when) > 1 else None))
 
     ops[op_name] = {
         "params": params,
@@ -705,7 +567,7 @@ def register_ops(
     """
     _ = (modules_or_buffers, max_seqs)
     if meta is None:
-        meta = load_meta(Path(__file__).resolve().parents[1] / "build" / "sm_120")
+        meta = load_meta(BUILD_DIR)
     mods = meta["modules"] if "modules" in meta else meta
     if sm_count is None:
         sm_count = int(target_sm["sms"]) if target_sm and "sms" in target_sm else DEFAULT_SM_COUNT
@@ -1111,14 +973,14 @@ def register_ops(
             32,
         )
 
-    # 6. SM120 CUTLASS Grouped GEMMs (NVFP4 + MXFP8)
+    # 6. SM100 CUTLASS Grouped GEMMs (NVFP4 + MXFP8)
     if include_nvfp4:
         _register_gemm_op(
-            ops, "moe_nvfp4_gemm", "moe_nvfp4_sm120", mods["moe_nvfp4_sm120"], True, max_tokens, sm_count, token_axis
+            ops, "moe_nvfp4_gemm", "moe_nvfp4_sm100", mods["moe_nvfp4_sm100"], True, max_tokens, sm_count, token_axis
         )
     if include_mxfp8:
         _register_gemm_op(
-            ops, "moe_mxfp8_gemm", "moe_mxfp8_sm120", mods["moe_mxfp8_sm120"], False, max_tokens, sm_count, token_axis
+            ops, "moe_mxfp8_gemm", "moe_mxfp8_sm100", mods["moe_mxfp8_sm100"], False, max_tokens, sm_count, token_axis
         )
 
     # 7. Combine kernels (cached L2 loads for T <= 64, 4-wide streaming prefetch for T >= 65)

@@ -20,6 +20,8 @@ for _cu_lib in (
         ctypes.CDLL(_cu_lib, mode=ctypes.RTLD_GLOBAL)
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from arch import BUILD_DIR  # noqa: E402
 sys.path.insert(0, str(ROOT / "scripts"))
 import loop_manifest as lm
 
@@ -27,7 +29,7 @@ _WORKSPACE = ROOT.parent
 KERN_BIN = Path(os.environ.get("KERN_BIN", _WORKSPACE / "kern/target/release/kern"))
 KERN_PY_ROOT = Path(os.environ.get("KERN_PY_ROOT", _WORKSPACE / "kern/crates/kern-py/python"))
 KERN_LIB_SO = Path(os.environ.get("KERN_LIB_SO", _WORKSPACE / "kern/target/release/lib_kern.so"))
-KERNELS_DIR = ROOT / "build" / "sm_120"
+KERNELS_DIR = BUILD_DIR
 
 
 def _load_kern():

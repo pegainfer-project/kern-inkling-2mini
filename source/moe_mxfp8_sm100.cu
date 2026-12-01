@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-// SM120 MXFP8 Grouped GEMM adapter for Inkling-2-Mini MoE (Layers 20..23):
-//   - SwapAB=true, TileM=128, TileN in {32, 64}, TileK=128
+// SM100-family (GB300, sm_103a) MXFP8 Grouped GEMM adapter for Inkling-2-Mini MoE (Layers 20..23):
+//   - SwapAB=true, 1-SM tcgen05, TileM=128, TileN in {64, 128, 256}, TileK=128
 //   - ElementA = mx_float8_t<float_e4m3_t>, ElementSF = float_ue8m0_t (SFVecSize=32, 128x4 swizzled)
 //   - DTypeOut = cutlass::bfloat16_t, alpha = 1.0f
-//   - Compile with -DMOE_METADATA_PROBE as host binary to emit build/sm_120/moe_mxfp8_sm120.json
+//   - Compile with -DMOE_METADATA_PROBE as host binary to emit build/sm_103/moe_mxfp8_sm100.json
 //     (zero GPU calls!).
 
 #ifdef MOE_METADATA_PROBE
@@ -123,18 +123,18 @@ struct Mxfp8Traits {
   using LayoutB = cutlass::layout::ColumnMajor;
   using LayoutD = cutlass::layout::ColumnMajor;
   using ClusterShape = Shape<_1, _1, _1>;
-  using EpilogueSchedule = cutlass::epilogue::collective::EpilogueScheduleAuto;
+  using EpilogueSchedule = cutlass::epilogue::PtrArrayTmaWarpSpecialized1Sm;
   using ThreadBlockShape = Shape<Int<TileM>, Int<TileN>, Int<TileK>>;
 
   using CollectiveEpilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
-      cutlass::arch::Sm120, cutlass::arch::OpClassBlockScaledTensorOp, ThreadBlockShape,
+      cutlass::arch::Sm100, cutlass::arch::OpClassBlockScaledTensorOp, ThreadBlockShape,
       ClusterShape, cutlass::epilogue::collective::EpilogueTileAuto, ElementAccumulator,
       ElementCompute, ElementC, LayoutD*, AlignmentD, ElementD, LayoutD*, AlignmentD,
       EpilogueSchedule>::CollectiveOp;
 
-  using MainloopSchedule = cutlass::gemm::collective::KernelScheduleAuto;
+  using MainloopSchedule = cutlass::gemm::KernelPtrArrayTmaWarpSpecialized1SmMxf8f6f4Sm100;
   using CollectiveMainloop = typename cutlass::gemm::collective::CollectiveBuilder<
-      cutlass::arch::Sm120, cutlass::arch::OpClassBlockScaledTensorOp, ElementAMainloop, LayoutA*,
+      cutlass::arch::Sm100, cutlass::arch::OpClassBlockScaledTensorOp, ElementAMainloop, LayoutA*,
       AlignmentA, ElementBMainloop, LayoutB*, AlignmentB, ElementAccumulator, ThreadBlockShape,
       ClusterShape,
       cutlass::gemm::collective::StageCountAutoCarveout<static_cast<int>(
@@ -146,8 +146,9 @@ struct Mxfp8Traits {
                                            void>;
 };
 
-struct Mxfp8KernelN32 : public Mxfp8Traits<32>::BaseKernel {};
 struct Mxfp8KernelN64 : public Mxfp8Traits<64>::BaseKernel {};
+struct Mxfp8KernelN128 : public Mxfp8Traits<128>::BaseKernel {};
+struct Mxfp8KernelN256 : public Mxfp8Traits<256>::BaseKernel {};
 
 using TraitsRef = Mxfp8Traits<64>;
 using ProblemShape = typename TraitsRef::ProblemShape;
@@ -159,18 +160,16 @@ using ScaleConfig = typename TraitsRef::BaseKernel::CollectiveMainloop::Sm1xxBlk
 using LayoutSFA = typename TraitsRef::BaseKernel::CollectiveMainloop::InternalLayoutSFA;
 using LayoutSFB = typename TraitsRef::BaseKernel::CollectiveMainloop::InternalLayoutSFB;
 
-static_assert(std::is_same_v<typename Mxfp8Traits<32>::BaseKernel::InternalStrideA, StrideA>);
-static_assert(std::is_same_v<typename Mxfp8Traits<32>::BaseKernel::InternalStrideB, StrideB>);
-static_assert(std::is_same_v<typename Mxfp8Traits<32>::BaseKernel::InternalStrideD, StrideD>);
+static_assert(std::is_same_v<typename Mxfp8Traits<256>::BaseKernel::InternalStrideA, StrideA>);
+static_assert(std::is_same_v<typename Mxfp8Traits<256>::BaseKernel::InternalStrideB, StrideB>);
+static_assert(std::is_same_v<typename Mxfp8Traits<256>::BaseKernel::InternalStrideD, StrideD>);
 static_assert(
-    std::is_same_v<typename Mxfp8Traits<32>::BaseKernel::CollectiveMainloop::InternalLayoutSFA,
+    std::is_same_v<typename Mxfp8Traits<256>::BaseKernel::CollectiveMainloop::InternalLayoutSFA,
                    LayoutSFA>);
 static_assert(
-    std::is_same_v<typename Mxfp8Traits<32>::BaseKernel::CollectiveMainloop::InternalLayoutSFB,
+    std::is_same_v<typename Mxfp8Traits<256>::BaseKernel::CollectiveMainloop::InternalLayoutSFB,
                    LayoutSFB>);
 static_assert(TraitsRef::BaseKernel::CollectiveMainloop::TiledMma::SFVecSize == 32);
-static_assert(Mxfp8KernelN32::SharedStorageSize <= 101376, "N32 exceeds SM120 99KiB SMEM");
-static_assert(Mxfp8KernelN64::SharedStorageSize <= 101376, "N64 exceeds SM120 99KiB SMEM");
 
 }  // namespace moe_mxfp8
 
@@ -261,268 +260,10 @@ extern "C" __global__ void __launch_bounds__(128) moe_mxfp8_prepare_args(
 #endif
 }
 
-namespace {
-
-__device__ __forceinline__ uint4 mxfp8_ld_w_cs(const void* ptr) {
-  uint4 v;
-  asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
-               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-               : "l"(ptr));
-  return v;
-}
-
-__device__ __forceinline__ uint32_t mxfp8_ld_sf_nc(const void* ptr) {
-  uint32_t v;
-  asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
-  return v;
-}
-
-__device__ __forceinline__ void mxfp8_transpose_4x4(
-    uint4 v, int tid_g, uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3) {
-  int odd = tid_g & 1;
-  uint32_t p0 = __shfl_xor_sync(0xFFFFFFFFu, odd ? v.x : v.y, 1);
-  uint32_t p1 = __shfl_xor_sync(0xFFFFFFFFu, odd ? v.z : v.w, 1);
-  uint32_t u0 = odd ? p0 : v.x;
-  uint32_t u1 = odd ? v.y : p0;
-  uint32_t u2 = odd ? p1 : v.z;
-  uint32_t u3 = odd ? v.w : p1;
-  int hi = (tid_g >> 1) & 1;
-  uint32_t q0 = __shfl_xor_sync(0xFFFFFFFFu, hi ? u0 : u2, 2);
-  uint32_t q1 = __shfl_xor_sync(0xFFFFFFFFu, hi ? u1 : u3, 2);
-  r0 = hi ? q0 : u0;
-  r1 = hi ? q1 : u1;
-  r2 = hi ? u2 : q0;
-  r3 = hi ? u3 : q1;
-}
-
-__device__ __forceinline__ void mxfp8_mma_m16n8k32(
-    float& d0, float& d1, float& d2, float& d3,
-    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-    uint32_t b0, uint32_t b1,
-    uint32_t sfa, uint32_t sfb, uint16_t bid) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-  uint16_t const zero = 0;
-  asm volatile(
-      "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
-      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
-      "{%10}, {%11, %12}, {%13}, {%14, %15};\n"
-      : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
-        "r"(sfa), "h"(bid), "h"(zero), "r"(sfb), "h"(bid), "h"(zero));
-#endif
-}
-
-}  // namespace
-
-// Custom SM120 low-M MXFP8 Grouped GEMM for round/decode (T <= 32):
-//   - Single-launch persistent kernel (eliminates moe_mxfp8_prepare_args & TMA tensormap updates)
-//   - Active-expert compaction directly from m_indptr (zero empty-expert iteration)
-//   - Native SM120 block-scaled mma.m16n8k32 (SwapAB: 64 weight rows x up to 32 activation rows)
-//   - kMaxRows = 32 guarantees 1.00x DRAM weight reads per active expert for all T <= 32
-//   - 3x-unrolled K=384 streaming ld.global.cs.v4.u32 weight loads + L1/L2 cached UE8M0 scales
-//   - On-the-fly L1/L2 activation loads keep REG <= 168 (3 CTAs/SM, STACK:0)
-//   - Bit-exact BF16 output matching CUTLASS 128x32x128
-// Grid: (sm_count * 4, 1, 1), Block: (128, 1, 1)
-extern "C" __global__ void __launch_bounds__(128, 2) moe_mxfp8_gemm_lowm(
-    const uint8_t* __restrict__ A_acts,
-    const uint8_t* __restrict__ B_weights,
-    const uint8_t* __restrict__ SFA_acts,
-    const uint8_t* __restrict__ SFB_weights,
-    __nv_bfloat16* __restrict__ D_out,
-    const int* __restrict__ m_indptr,
-    int n,
-    int k,
-    int num_groups) {
-  constexpr int kWarps = 4;
-  constexpr int kTileM = kWarps * 16;  // 64
-  constexpr int kE = 128;
-  constexpr int kMaxRows = 32;
-  constexpr int kMaxN8 = kMaxRows / 8;  // 4
-  constexpr int kUnrollK128 = 3;        // 3 * 128 = 384: exact divisor of K=2304 (6x) and K=1152 (3x)
-
-  __shared__ int s_indptr[kE + 1];
-  __shared__ int s_ntile_prefix[kE + 1];
-  __shared__ __align__(16) __nv_bfloat16 s_out[kMaxRows][kTileM + 8];
-
-  int const tid = threadIdx.x;
-  int const warp = tid >> 5;
-  int const lane = tid & 31;
-  int const grp = lane >> 2;
-  int const tid_g = lane & 3;
-  bool const load_sfa = (tid_g < 2);
-
-#if (__CUDA_ARCH__ >= 900)
-  asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
-
-  for (int i = tid; i <= kE; i += kWarps * 32) {
-    s_indptr[i] = (i <= num_groups) ? m_indptr[i] : m_indptr[num_groups];
-  }
-  __syncthreads();
-
-  if (warp == 0) {
-    int run = 0;
-#pragma unroll
-    for (int g = 0; g < 4; ++g) {
-      int e = g * 32 + lane;
-      int cnt = s_indptr[e + 1] - s_indptr[e];
-      int nt = (cnt + kMaxRows - 1) >> 5;
-      int x = nt;
-#pragma unroll
-      for (int s = 1; s < 32; s <<= 1) {
-        int y = __shfl_up_sync(0xFFFFFFFFu, x, s);
-        if (lane >= s) x += y;
-      }
-      s_ntile_prefix[e] = run + (x - nt);
-      run += __shfl_sync(0xFFFFFFFFu, x, 31);
-    }
-    if (lane == 0) s_ntile_prefix[kE] = run;
-  }
-  __syncthreads();
-
-  int const total_ntiles = s_ntile_prefix[kE];
-  int const m_tiles_per_n = n / kTileM;
-  int const total_tiles = total_ntiles * m_tiles_per_n;
-  int const sf_n = ((n + 127) >> 7) << 7;
-  int const sf_k = (((k + 127) >> 7) << 7) >> 5;  // k / 32
-  int const sf_k_div4 = sf_k >> 2;                 // k / 128
-  int const num_k128 = k >> 7;
-
-  for (int tile_id = blockIdx.x; tile_id < total_tiles; tile_id += gridDim.x) {
-    int const ntile_global = tile_id / m_tiles_per_n;
-    int const m_tile = tile_id - ntile_global * m_tiles_per_n;
-
-    int lo = 0, hi = kE;
-    while (hi - lo > 1) {
-      int mid = (lo + hi) >> 1;
-      if (s_ntile_prefix[mid] <= ntile_global)
-        lo = mid;
-      else
-        hi = mid;
-    }
-    int const e = lo;
-    int const local_nt = ntile_global - s_ntile_prefix[e];
-    int const m_off_e = s_indptr[e];
-    int const cnt_e = s_indptr[e + 1] - m_off_e;
-    int const row_start_local = local_nt * kMaxRows;
-    int const rows_this_tile = min(kMaxRows, cnt_e - row_start_local);
-    int const row_start_global = m_off_e + row_start_local;
-    int const m_base = m_tile * kTileM + warp * 16;
-
-    const uint8_t* W_e = B_weights + int64_t(e) * n * k;
-    const uint8_t* SFW_e = SFB_weights + int64_t(e) * sf_n * sf_k;
-    int64_t const sf_m_off_e = ((int64_t(m_off_e) + int64_t(e) * 127) >> 7) << 7;
-    const uint8_t* SFA_e = SFA_acts + sf_m_off_e * sf_k;
-
-    const uint8_t* W_row0 = W_e + int64_t(m_base + grp) * k + tid_g * 16;
-    const uint8_t* W_row1 = W_e + int64_t(m_base + grp + 8) * k + tid_g * 16;
-    int const sf_r = m_base + grp + (lane & 1) * 8;
-    int64_t const sfa_base = (int64_t(sf_r >> 7) * sf_k_div4) * 512 +
-                             (sf_r & 31) * 16 + ((sf_r >> 5) & 3) * 4;
-
-    const uint8_t* B_tile_base = A_acts + int64_t(row_start_global) * k + tid_g * 16;
-    int64_t const sfb_tile_off =
-        (int64_t(row_start_local >> 7) * sf_k_div4) * 512 +
-        ((row_start_local >> 5) & 3) * 4 +
-        (row_start_local & 31) * 16 + grp * 16;
-    const uint8_t* SFB_tile = SFA_e + sfb_tile_off;
-
-    float acc[kMaxN8][4];
-#pragma unroll
-    for (int nb = 0; nb < kMaxN8; ++nb) {
-      acc[nb][0] = 0.0f;
-      acc[nb][1] = 0.0f;
-      acc[nb][2] = 0.0f;
-      acc[nb][3] = 0.0f;
-    }
-
-    for (int ks = 0; ks + kUnrollK128 <= num_k128; ks += kUnrollK128) {
-      uint4 w0_lo[kUnrollK128], w0_hi[kUnrollK128], w1_lo[kUnrollK128], w1_hi[kUnrollK128];
-      uint32_t sfa_buf[kUnrollK128];
-
-#pragma unroll
-      for (int u = 0; u < kUnrollK128; ++u) {
-        int kb = (ks + u) * 128;
-        int blk = ks + u;
-        w0_lo[u] = mxfp8_ld_w_cs(W_row0 + kb);
-        w0_hi[u] = mxfp8_ld_w_cs(W_row0 + kb + 64);
-        w1_lo[u] = mxfp8_ld_w_cs(W_row1 + kb);
-        w1_hi[u] = mxfp8_ld_w_cs(W_row1 + kb + 64);
-        sfa_buf[u] = load_sfa ? mxfp8_ld_sf_nc(SFW_e + sfa_base + int64_t(blk) * 512) : 0u;
-      }
-
-#pragma unroll
-      for (int u = 0; u < kUnrollK128; ++u) {
-        int kb = (ks + u) * 128;
-        int blk = ks + u;
-        uint32_t sfa = __shfl_sync(0xFFFFFFFFu, sfa_buf[u], (lane & ~2));
-        uint32_t a0_0, a2_0, a0_1, a2_1, a1_0, a3_0, a1_1, a3_1;
-        uint32_t a0_2, a2_2, a0_3, a2_3, a1_2, a3_2, a1_3, a3_3;
-        mxfp8_transpose_4x4(w0_lo[u], tid_g, a0_0, a2_0, a0_1, a2_1);
-        mxfp8_transpose_4x4(w1_lo[u], tid_g, a1_0, a3_0, a1_1, a3_1);
-        mxfp8_transpose_4x4(w0_hi[u], tid_g, a0_2, a2_2, a0_3, a2_3);
-        mxfp8_transpose_4x4(w1_hi[u], tid_g, a1_2, a3_2, a1_3, a3_3);
-#pragma unroll
-        for (int nb = 0; nb < kMaxN8; ++nb) {
-          if (nb == 0 || nb * 8 < rows_this_tile) {
-            bool const valid = (nb * 8 + grp < rows_this_tile);
-            const uint8_t* bptr = B_tile_base + int64_t(nb * 8 + grp) * k + kb;
-            uint4 blo = valid ? *reinterpret_cast<const uint4*>(bptr) : make_uint4(0, 0, 0, 0);
-            uint4 bhi = valid ? *reinterpret_cast<const uint4*>(bptr + 64) : make_uint4(0, 0, 0, 0);
-            uint32_t sfb = valid ? mxfp8_ld_sf_nc(SFB_tile + nb * 128 + int64_t(blk) * 512) : 0u;
-            uint32_t b0_0, b1_0, b0_1, b1_1;
-            mxfp8_transpose_4x4(blo, tid_g, b0_0, b1_0, b0_1, b1_1);
-            mxfp8_mma_m16n8k32(acc[nb][0], acc[nb][1], acc[nb][2], acc[nb][3],
-                               a0_0, a1_0, a2_0, a3_0, b0_0, b1_0, sfa, sfb, 0);
-            mxfp8_mma_m16n8k32(acc[nb][0], acc[nb][1], acc[nb][2], acc[nb][3],
-                               a0_1, a1_1, a2_1, a3_1, b0_1, b1_1, sfa, sfb, 1);
-            mxfp8_transpose_4x4(bhi, tid_g, b0_0, b1_0, b0_1, b1_1);
-            mxfp8_mma_m16n8k32(acc[nb][0], acc[nb][1], acc[nb][2], acc[nb][3],
-                               a0_2, a1_2, a2_2, a3_2, b0_0, b1_0, sfa, sfb, 2);
-            mxfp8_mma_m16n8k32(acc[nb][0], acc[nb][1], acc[nb][2], acc[nb][3],
-                               a0_3, a1_3, a2_3, a3_3, b0_1, b1_1, sfa, sfb, 3);
-          }
-        }
-      }
-    }
-
-    int const n0 = tid_g * 2;
-    int const n1 = tid_g * 2 + 1;
-#pragma unroll
-    for (int nb = 0; nb < kMaxN8; ++nb) {
-      if (nb * 8 < rows_this_tile) {
-        int r0 = nb * 8 + n0;
-        int r1 = nb * 8 + n1;
-        if (r0 < rows_this_tile) {
-          s_out[r0][warp * 16 + grp] = __float2bfloat16_rn(acc[nb][0]);
-          s_out[r0][warp * 16 + grp + 8] = __float2bfloat16_rn(acc[nb][2]);
-        }
-        if (r1 < rows_this_tile) {
-          s_out[r1][warp * 16 + grp] = __float2bfloat16_rn(acc[nb][1]);
-          s_out[r1][warp * 16 + grp + 8] = __float2bfloat16_rn(acc[nb][3]);
-        }
-      }
-    }
-    __syncthreads();
-
-    constexpr int kU4PerRow = kTileM / 8;
-    int const total_u4 = rows_this_tile * kU4PerRow;
-    for (int idx = tid; idx < total_u4; idx += kWarps * 32) {
-      int r = idx / kU4PerRow;
-      int c = (idx - r * kU4PerRow) * 8;
-      *reinterpret_cast<uint4*>(D_out + int64_t(row_start_global + r) * n + m_tile * kTileM + c) =
-          *reinterpret_cast<const uint4*>(&s_out[r][c]);
-    }
-    __syncthreads();
-  }
-#if (__CUDA_ARCH__ >= 900)
-  __syncthreads();
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
-}
-
-template __global__ void cutlass::device_kernel<moe_mxfp8::Mxfp8KernelN32>(
-    CUTLASS_GRID_CONSTANT typename moe_mxfp8::Mxfp8KernelN32::Params const);
+template __global__ void cutlass::device_kernel<moe_mxfp8::Mxfp8KernelN128>(
+    CUTLASS_GRID_CONSTANT typename moe_mxfp8::Mxfp8KernelN128::Params const);
+template __global__ void cutlass::device_kernel<moe_mxfp8::Mxfp8KernelN256>(
+    CUTLASS_GRID_CONSTANT typename moe_mxfp8::Mxfp8KernelN256::Params const);
 template __global__ void cutlass::device_kernel<moe_mxfp8::Mxfp8KernelN64>(
     CUTLASS_GRID_CONSTANT typename moe_mxfp8::Mxfp8KernelN64::Params const);
 
@@ -574,6 +315,10 @@ static void emit_variant(const char* name, int tile_n, int sm_count) {
     std::memset(&p.mainloop.tma_load_b.tma_desc_, 0, 128);
     std::memset(&p.mainloop.tma_load_sfa.tma_desc_, 0, 128);
     std::memset(&p.mainloop.tma_load_sfb.tma_desc_, 0, 128);
+    std::memset(&p.mainloop.tma_load_a_fallback.tma_desc_, 0, 128);
+    std::memset(&p.mainloop.tma_load_b_fallback.tma_desc_, 0, 128);
+    std::memset(&p.mainloop.tma_load_sfa_fallback.tma_desc_, 0, 128);
+    std::memset(&p.mainloop.tma_load_sfb_fallback.tma_desc_, 0, 128);
     std::memset(&p.epilogue.tma_store_d.tma_desc_, 0, 128);
   };
   zero_tma(p0);
@@ -582,11 +327,8 @@ static void emit_variant(const char* name, int tile_n, int sm_count) {
 
   p0.mainloop.tensormaps = nullptr;
   p0.epilogue.tensormaps = nullptr;
-  p0.workspace = nullptr;
   p0_chk.mainloop.tensormaps = nullptr;
   p0_chk.epilogue.tensormaps = nullptr;
-  p0_chk.workspace = nullptr;
-  p1.workspace = nullptr;
 
   auto off = [&](const void* field) -> size_t {
     return size_t(reinterpret_cast<const char*>(field) - reinterpret_cast<const char*>(&p0));
@@ -599,13 +341,13 @@ static void emit_variant(const char* name, int tile_n, int sm_count) {
     if (b0[i] != b0_chk[i]) b0[i] = 0;
   }
   size_t off_sm = off(&p0.hw_info.sm_count);
-  size_t off_bap = off(&p0.scheduler.blocks_across_problem_);
+  size_t off_bap = off(&p0.scheduler.params_sm90_.blocks_across_problem_);
   size_t off_mtm = off(&p0.mainloop.tensormaps);
   size_t off_etm = off(&p0.epilogue.tensormaps);
   for (size_t i = 0; i < sizeof(Params); ++i) {
     if (b0_chk[i] != b0[i]) continue;  // was padding
     bool in_sm = (i >= off_sm && i < off_sm + sizeof(p0.hw_info.sm_count));
-    bool in_bap = (i >= off_bap && i < off_bap + sizeof(p0.scheduler.blocks_across_problem_));
+    bool in_bap = (i >= off_bap && i < off_bap + sizeof(p0.scheduler.params_sm90_.blocks_across_problem_));
     bool in_mtm = (i >= off_mtm && i < off_mtm + sizeof(p0.mainloop.tensormaps));
     bool in_etm = (i >= off_etm && i < off_etm + sizeof(p0.epilogue.tensormaps));
     if (!in_sm && !in_bap && !in_mtm && !in_etm && b0[i] != b1[i]) {
@@ -628,6 +370,10 @@ static void emit_variant(const char* name, int tile_n, int sm_count) {
   printf("  \"shared_mem\":%d,\"max_threads\":%u,\n",
          int(Kernel::SharedStorageSize), unsigned(Kernel::MaxThreadsPerBlock));
   printf("  \"sm_count_default\":%d,\n", sm_count);
+  {
+    dim3 g = Kernel::get_grid_shape(p0);
+    printf("  \"grid\":[%u,%u,%u],\"raster\":%d,\n", g.x, g.y, g.z, int(p0.scheduler.params_sm90_.raster_order_));
+  }
   printf("  \"epi_ws_bytes\":%zu,\"main_ws_bytes\":%zu,\n", epi_ws_bytes, main_ws_bytes);
   printf("  \"epi_ws_per_sm\":%zu,\"main_ws_per_sm\":%zu,\n", epi_ws_per_sm, main_ws_per_sm);
   printf("  \"sizeof\":{\n");
@@ -642,7 +388,7 @@ static void emit_variant(const char* name, int tile_n, int sm_count) {
   printf("    \"offsets\":{\n");
   printf("      \"problem_shapes\":%zu,\n", off(&p0.problem_shape.problem_shapes));
   printf("      \"scheduler_problem_shapes\":%zu,\n",
-         off(&p0.scheduler.problem_shapes_.problem_shapes));
+         off(&p0.scheduler.params_sm90_.problem_shapes_.problem_shapes));
   printf("      \"ptr_A\":%zu,\"dA\":%zu,\"ptr_B\":%zu,\"dB\":%zu,\n",
          off(&p0.mainloop.ptr_A), off(&p0.mainloop.dA),
          off(&p0.mainloop.ptr_B), off(&p0.mainloop.dB));
@@ -661,6 +407,12 @@ static void emit_variant(const char* name, int tile_n, int sm_count) {
   printf("      \"hw_info_sm_count\":%zu,\"scheduler_blocks_across_problem\":%zu\n",
          off_sm, off_bap);
   printf("    },\n");
+  printf("    \"tma_call_offsets\":[%zu,%zu,%zu,%zu,%zu,%zu,%zu,%zu,%zu],\n",
+         off(&p0.mainloop.tma_load_a.tma_desc_), off(&p0.mainloop.tma_load_b.tma_desc_),
+         off(&p0.mainloop.tma_load_a_fallback.tma_desc_), off(&p0.mainloop.tma_load_b_fallback.tma_desc_),
+         off(&p0.mainloop.tma_load_sfa.tma_desc_), off(&p0.mainloop.tma_load_sfb.tma_desc_),
+         off(&p0.mainloop.tma_load_sfa_fallback.tma_desc_), off(&p0.mainloop.tma_load_sfb_fallback.tma_desc_),
+         off(&p0.epilogue.tma_store_d.tma_desc_));
   printf("    \"tma_calls\":[");
   for (size_t idx = 0; idx < tmas.size(); ++idx) {
     const auto& c = tmas[idx];
@@ -682,11 +434,13 @@ static void emit_variant(const char* name, int tile_n, int sm_count) {
 }
 
 int main(int argc, char** argv) {
-  int sm_count = (argc > 1) ? atoi(argv[1]) : 110;
+  int sm_count = (argc > 1) ? atoi(argv[1]) : 152;
   printf("{\n");
-  emit_variant<moe_mxfp8::Mxfp8KernelN32>("n32", 32, sm_count);
-  printf(",\n");
   emit_variant<moe_mxfp8::Mxfp8KernelN64>("n64", 64, sm_count);
+  printf(",\n");
+  emit_variant<moe_mxfp8::Mxfp8KernelN128>("n128", 128, sm_count);
+  printf(",\n");
+  emit_variant<moe_mxfp8::Mxfp8KernelN256>("n256", 256, sm_count);
   printf("\n}\n");
   return 0;
 }

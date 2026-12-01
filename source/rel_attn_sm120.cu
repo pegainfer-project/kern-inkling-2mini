@@ -6,6 +6,7 @@
 // bank-conflict-free ldmatrix.m8n8.x4 / .x4.trans, and native mma.sync.m16n8k16
 // (BF16 inputs, FP32 accumulation) with fused relative bias + Gate/Sink epilogue.
 
+#include "fp8_bf16.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cstdint>
@@ -49,7 +50,7 @@ __device__ __forceinline__ float sigmoid_exact(float x) {
 
 __device__ __forceinline__ uint32_t cvt_e4m3x2_to_bf16x2(uint16_t raw) {
   uint32_t out;
-  asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(raw));
+  out = kern_e4m3x2_to_bf16x2(raw);
   return out;
 }
 

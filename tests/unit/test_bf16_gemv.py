@@ -14,7 +14,8 @@ from pathlib import Path
 import torch
 
 ROOT = Path(__file__).resolve().parents[2]
-BUILD_DIR = ROOT / "build/sm_120"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from arch import BUILD_DIR  # noqa: E402
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import attn_manifest as am  # noqa: E402

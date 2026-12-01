@@ -2,6 +2,7 @@
 // Adapted from kern/tools/kernels-src/spec_round.cu for SM120,
 // plus SM120 Blackwell Tensor-Core Split-KV Paged FP8 Attention + PDL Combine for DSpark layer 1.
 
+#include "fp8_bf16.cuh"
 #include <cuda_bf16.h>
 #include <cmath>
 #include <cstdint>
@@ -104,7 +105,7 @@ __device__ __forceinline__ void ds_cp_async_wait() {
 
 __device__ __forceinline__ uint32_t ds_cvt_e4m3x2_to_bf16x2(uint16_t x) {
   uint32_t res;
-  asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(res) : "h"(x));
+  res = kern_e4m3x2_to_bf16x2(x);
   return res;
 }
 
