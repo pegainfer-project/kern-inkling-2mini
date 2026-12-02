@@ -173,11 +173,18 @@ flags = "plain"
 includes = []
 
 [kernels."spec_sampling"]
-sha256 = "e9fe89a397bb71c623ddd5f45d0bf947509cac80f0d1b3ffceaa81e59455d384"
+sha256 = "8093b1e356a025d60b1cd54322d1af4a792c831b51744ffd90064cfe862542cd"
 milestone = "M4"
 source = "source/sampling.cu"
 flags = "plain"
 includes = ["flashinfer"]
+
+[kernels."teacher_topk"]
+sha256 = "b31f4c47a3c57889e404a99040417bc8081ca79fe1ff072c7b67c3f235ee55a6"
+milestone = "M4"
+source = "source/teacher_topk.cu"
+flags = "plain"
+includes = []
 
 [kernels."spec_sample_glue"]
 sha256 = "ba82b6074039a5d6eb9d88f60d2071c01d772b716c70deae66c437aa9e8975e9"
