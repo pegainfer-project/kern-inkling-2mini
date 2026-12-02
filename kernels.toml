@@ -173,7 +173,7 @@ flags = "plain"
 includes = []
 
 [kernels."spec_sampling"]
-sha256 = "886ef46f786a9b7ce7ba100a897c6369d15a0701d1a76667739c364ca2a2318e"
+sha256 = "e9fe89a397bb71c623ddd5f45d0bf947509cac80f0d1b3ffceaa81e59455d384"
 milestone = "M4"
 source = "source/sampling.cu"
 flags = "plain"
