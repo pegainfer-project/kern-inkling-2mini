@@ -134,6 +134,7 @@ def build_manifest(
     dspark_v_scale: float = 1.0,
     sms: int = 110,
     shared_mem: int = 101376,
+    tc_bulk_keys: int = attn_manifest.TC_BULK_KEYS,
 ) -> dict[str, Any]:
     max_tokens = max(chunk, max_seqs * 8)
     target_sm = {"sms": sms}
@@ -229,6 +230,9 @@ def build_manifest(
         dsl,
         max_seqs=max_seqs,
         page_columns=page_columns,
+        max_tokens=max_tokens,
+        context=context,
+        tc_bulk_keys=tc_bulk_keys,
     )
 
     layout = dspark_manifest.DsparkTargetLayout(
@@ -682,6 +686,11 @@ def main() -> None:
     ap.add_argument("--dspark-v-scale", type=float, default=1.0)
     ap.add_argument("--sms", type=int, default=110)
     ap.add_argument("--shared-mem", type=int, default=101376)
+    ap.add_argument(
+        "--tc-bulk-keys", type=int, default=attn_manifest.TC_BULK_KEYS,
+        help="SM103 prefill: bulk keys the dense tcgen05 scratch holds (multiple of 128); chunks beyond it "
+        "fall back to the mma.sync bulk kernel",
+    )
     args = ap.parse_args()
 
     kernels_dir = args.kernels if args.kernels.is_absolute() else ROOT / args.kernels
@@ -700,8 +709,16 @@ def main() -> None:
         dspark_v_scale=args.dspark_v_scale,
         sms=args.sms,
         shared_mem=args.shared_mem,
+        tc_bulk_keys=args.tc_bulk_keys,
     )
     write_bundle(manifest, kernels_dir, out_dir, args.checkpoint)
+    if attn_manifest.TC_BULK:
+        print(
+            f"attn_full_prefill: tcgen05 bulk up to {args.tc_bulk_keys} keys (seq_len <= "
+            f"{args.tc_bulk_keys + attn_manifest.REL_EXTENT + attn_manifest.PAGE - 1}); "
+            + ("longer chunks use the mma.sync fallback" if attn_manifest.max_bulk_keys(args.context) > args.tc_bulk_keys
+               else "covers --context")
+        )
     print(
         f"Generated {out_dir / 'model.json'} "
         f"(modules={len(manifest['modules'])}, buffers={len(manifest['buffers'])}, "

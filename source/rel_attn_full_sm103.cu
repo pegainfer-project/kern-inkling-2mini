@@ -10,6 +10,7 @@
 // the registers it would have produced.
 
 #include "rel_attn_sm120.cu"
+#include "fmha_sm103/bulk_contract.cuh"
 
 namespace {
 
@@ -316,3 +317,13 @@ KERN_FULL_BULK_SM103(kern_rel_full_bulk_m128_s3_sm103, 8, 3, 1)
 KERN_FULL_BULK_SM103(kern_rel_full_bulk_m128_s4_sm103, 8, 4, 1)
 KERN_FULL_BULK_SM103(kern_rel_full_bulk_m128_s3_2cta_sm103, 8, 3, 2)
 KERN_FULL_BULK_SM103(kern_rel_full_bulk_m64_s3_sm103, 4, 3, 2)
+
+// The chunks bulk_attn_sm103 skips: bulk keys beyond its dense scratch (kmax > max_keys).
+extern "C" __global__ void __launch_bounds__(256, 1) kern_rel_full_bulk_m128_s3_over_sm103(
+    const bf16* __restrict__ Q, const uint8_t* __restrict__ KVState, const int* __restrict__ BlockTable,
+    const int* __restrict__ SeqLens, float* __restrict__ OBulk, float* __restrict__ LseBulk, int num_tokens,
+    int max_keys, float sm_scale) {
+  const int seqlen_k = SeqLens[0];
+  if (bulk::bulk_keys(num_tokens - 1, seqlen_k - num_tokens, seqlen_k) <= max_keys) return;
+  run_full_prefill_bulk_shared_cvt<8, 3>(Q, KVState, BlockTable, SeqLens, OBulk, LseBulk, num_tokens, sm_scale);
+}

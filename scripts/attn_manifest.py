@@ -16,6 +16,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from arch import ARCH_DIR  # noqa: E402
+
 # ---------------------------------------------------------------------------
 # Unified Architectural State & Geometry Constants
 # ---------------------------------------------------------------------------
@@ -64,6 +66,15 @@ VISIT_TO_SWA_IDX = {
 
 FULL_VERIFY_TABLE_SEQS = 8  # rel_verify_sm120 keeps the per-seq split table in 8-entry smem arrays up to here
 FULL_VERIFY_SPLIT_BANDS = ((FULL_VERIFY_TABLE_SEQS + 1, 128, 4), (129, None, 2))  # above it: seqs lo..hi -> S * seqs splits
+
+# SM103 full-attention prefill bulk (tokens >= TC_BULK_MIN_TOKENS): gather paged FP8 KV into dense bf16 Kd / Vd,
+# tcgen05 FMHA over TC_BULK_SPLITS key splits, combine. Kd / Vd hold tc_bulk_keys + TC_BULK_SPLITS * 128 rows;
+# chunks with more bulk keys than that skip the three stages and run kern_rel_full_bulk_m128_s3_over_sm103.
+TC_BULK = ARCH_DIR == "sm_103"
+TC_BULK_MODULES = ("bulk_attn_sm103", "rel_attn_full_sm103") if TC_BULK else ()
+TC_BULK_SPLITS = 3
+TC_BULK_KEYS = 131072
+TC_BULK_MIN_TOKENS = 513
 
 DEFAULT_CONTEXT = 1048576 + PAGE  # 1,048,640 (headroom for MTP rows=8)
 DEFAULT_PAGE_COLUMNS = DEFAULT_CONTEXT // PAGE + 1  # 16,385
@@ -160,7 +171,7 @@ def register_modules(
     """Register sconv.cubin, attn_prologue.cubin, and all attn_*.cubin Triton AOT modules."""
     if dsl is None:
         dsl = load_dsl(kernels_dir)
-    for mod_name in ("sconv", "attn_prologue", "rel_attn_sm120", "rel_verify_sm120", "bf16_gemv_sm120"):
+    for mod_name in ("sconv", "attn_prologue", "rel_attn_sm120", "rel_verify_sm120", "bf16_gemv_sm120", *TC_BULK_MODULES):
         cubin_path = kernels_dir / f"{mod_name}.cubin"
         modules[mod_name] = {
             "source": cubin_path.name,
@@ -275,11 +286,106 @@ def _triton_launch(
     return launch
 
 
+def max_bulk_keys(context: int) -> int:
+    """Most bulk keys a prefill chunk can attend to with seq_len <= context (bulk_contract.cuh bulk_keys)."""
+    return max(context - REL_EXTENT, 0) // PAGE * PAGE
+
+
+def tc_bulk_prefill(max_tokens: int, max_keys: int, fallback: bool) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """attn_full_prefill bulk launches (gather, tcgen05 FMHA, combine[, over-capacity m128]) and their scratch."""
+    if max_keys <= 0 or max_keys % 128:
+        raise ValueError(f"tc_bulk_keys must be a positive multiple of 128, got {max_keys}")
+    s = TC_BULK_SPLITS
+    rows = max_keys + s * 128
+    when = {"var": "tokens", "min": TC_BULK_MIN_TOKENS}
+    bf16_bytes = 2
+
+    def tensormap(base: dict[str, Any], dims: list[int], strides: list[int], box: list[int]) -> dict[str, Any]:
+        return {**base, "dtype": "bf16", "dims": dims, "strides": strides, "box": box, "swizzle": 128, "l2_promotion": 128}
+
+    def kv_map(scratch: str) -> dict[str, Any]:
+        return tensormap(
+            {"scratch": scratch}, [HEAD_DIM, rows, KV_HEADS],
+            [KV_HEADS * HEAD_DIM * bf16_bytes, HEAD_DIM * bf16_bytes], [64, 128, 1],
+        )
+
+    q_map = tensormap(
+        {"param": 0}, [HEAD_DIM, max_tokens, HEADS // KV_HEADS, KV_HEADS],
+        [HEADS * HEAD_DIM * bf16_bytes, HEAD_DIM * bf16_bytes, HEADS // KV_HEADS * HEAD_DIM * bf16_bytes], [64, 128, 1, 1],
+    )
+    launches = [
+        {
+            "module": "bulk_attn_sm103",
+            "entry": f"kern_bulk_gather_s{s}",
+            "params": ["in state", "in buffer<i32>", "in buffer<i32>", "out buffer<bf16>", "out buffer<bf16>", "i32", "i32"],
+            "grid": [TC_BULK_KEYS // PAGE, 2, 1],
+            "block": [512, 1, 1],
+            "args": [{"param": 1}, {"param": 5}, {"param": 6}, {"scratch": "kd"}, {"scratch": "vd"}, {"param": 8},
+                     _i32(max_keys)],
+            "when": when,
+        },
+        {
+            "module": "bulk_attn_sm103",
+            "entry": "bulk_fmha_sm103",
+            "params": ["bytes<512>"],
+            "grid": [_ceil_div("tokens", 256), HEADS, s],
+            "block": [512, 1, 1],
+            "shared_mem": 164048,
+            "args": [{"pack": {"size": 512, "fields": [
+                {"at": 0, "tensormap": q_map},
+                {"at": 128, "tensormap": kv_map("kd")},
+                {"at": 256, "tensormap": kv_map("vd")},
+                {"at": 384, "param": 6},
+                {"at": 392, "scratch": "o_split"},
+                {"at": 400, "scratch": "lse_split"},
+                {"at": 408, "var": "tokens"},
+                {"at": 412, "i32": s},
+                {"at": 416, "param": 11},
+                {"at": 420, "i32": max_keys},
+            ]}}],
+            "when": when,
+        },
+        {
+            "module": "bulk_attn_sm103",
+            "entry": f"kern_bulk_combine_s{s}",
+            "params": ["in buffer<f32>", "in buffer<f32>", "in buffer<i32>", "out buffer<f32>", "out buffer<f32>", "i32", "i32"],
+            "grid": [_mul("tokens", HEADS * 32 // 256), 1, 1],
+            "block": [256, 1, 1],
+            "args": [{"scratch": "o_split"}, {"scratch": "lse_split"}, {"param": 6}, {"scratch": "o_bulk"},
+                     {"scratch": "lse_bulk"}, {"param": 8}, _i32(max_keys)],
+            "when": when,
+        },
+    ]
+    over = {
+        "module": "rel_attn_full_sm103",
+        "entry": "kern_rel_full_bulk_m128_s3_over_sm103",
+        "params": ["in buffer<bf16>", "in state", "in buffer<i32>", "in buffer<i32>", "out buffer<f32>", "out buffer<f32>",
+                   "i32", "i32", "f32"],
+        "grid": [_ceil_div("tokens", 128), HEADS, 1],
+        "block": [256, 1, 1],
+        "shared_mem": 81920,
+        "args": [{"param": 0}, {"param": 1}, {"param": 5}, {"param": 6}, {"scratch": "o_bulk"}, {"scratch": "lse_bulk"},
+                 {"param": 8}, _i32(max_keys), {"param": 11}],
+        "when": when,
+    }
+    scratch = {
+        "kd": {"dtype": "bf16", "shape": [rows, KV_HEADS, HEAD_DIM]},
+        "vd": {"dtype": "bf16", "shape": [rows, KV_HEADS, HEAD_DIM]},
+        "o_split": {"dtype": "f32", "shape": [s, "tokens", HEADS, HEAD_DIM]},
+        "lse_split": {"dtype": "f32", "shape": [s, "tokens", HEADS]},
+    }
+    return [*launches, *([over] if fallback else [])], scratch
+
+
 def register_ops(
     ops: dict[str, Any],
     dsl: dict[str, Any],
     max_seqs: int = 8,
     page_columns: int = DEFAULT_PAGE_COLUMNS,
+    *,
+    max_tokens: int | None = None,
+    context: int = DEFAULT_CONTEXT,
+    tc_bulk_keys: int = TC_BULK_KEYS,
 ) -> None:
     """Register all M3 sconv, attn_prologue, SWA commit, and rel_attention ops."""
     # Linear projection for dynamic sconv weight_proj & general bf16 gemm
@@ -959,6 +1065,25 @@ def register_ops(
         "in buffer<i32>", "in buffer<i32>", "in buffer<f32>", "in buffer<f32>", "out buffer<bf16>",
         "i32", "i32", "i32", "i32", "f32", "f32",
     ]
+    sm120_bulk = {
+        "module": "rel_attn_sm120",
+        "entry": "kern_rel_full_prefill_bulk_bf16_m128_sm120",
+        "params": full_bulk_params,
+        "grid": [_ceil_div("tokens", 128), HEADS, 1],
+        "block": [256, 1, 1],
+        "shared_mem": 49152,
+        "args": [
+            {"param": 0}, {"param": 1},
+            {"param": 5}, {"param": 6}, {"scratch": "o_bulk"}, {"scratch": "lse_bulk"},
+            {"param": 8}, _i32(page_columns), {"param": 11},
+        ],
+        "when": {"var": "tokens", "min": TC_BULK_MIN_TOKENS},
+    }
+    bulk_launches, bulk_scratch = (
+        tc_bulk_prefill(
+            max_tokens or max(2048, max_seqs * 8), tc_bulk_keys, max_bulk_keys(context) > tc_bulk_keys,
+        ) if TC_BULK else ([sm120_bulk], {})
+    )
     ops["attn_full_prefill"] = {
         "params": full_if_params,
         "impl": {
@@ -967,6 +1092,7 @@ def register_ops(
                 "lse_part": {"dtype": "f32", "shape": [16, 64, HEADS]},
                 "o_bulk": {"dtype": "f32", "shape": ["tokens", HEADS, HEAD_DIM]},
                 "lse_bulk": {"dtype": "f32", "shape": ["tokens", HEADS]},
+                **bulk_scratch,
             },
             "launches": [
                 _triton_launch(
@@ -1009,20 +1135,7 @@ def register_ops(
                     ],
                     "when": {"var": "tokens", "min": 65, "max": 512},
                 },
-                {
-                    "module": "rel_attn_sm120",
-                    "entry": "kern_rel_full_prefill_bulk_bf16_m128_sm120",
-                    "params": full_bulk_params,
-                    "grid": [_ceil_div("tokens", 128), HEADS, 1],
-                    "block": [256, 1, 1],
-                    "shared_mem": 49152,
-                    "args": [
-                        {"param": 0}, {"param": 1},
-                        {"param": 5}, {"param": 6}, {"scratch": "o_bulk"}, {"scratch": "lse_bulk"},
-                        {"param": 8}, _i32(page_columns), {"param": 11},
-                    ],
-                    "when": {"var": "tokens", "min": 513},
-                },
+                *bulk_launches,
                 _triton_launch(
                     dsl,
                     "attn_full_prefill_tail",
@@ -1877,7 +1990,10 @@ def build_unit_manifest(
     dsl = register_modules(modules, kernels_dir)
     register_states(states)
     register_buffers(buffers, max_seqs=max_seqs, chunk=chunk, context=context, page_columns=page_columns)
-    register_ops(ops, dsl, max_seqs=max_seqs, page_columns=page_columns)
+    register_ops(
+        ops, dsl, max_seqs=max_seqs, page_columns=page_columns,
+        max_tokens=max(chunk, max_seqs * 8), context=context,
+    )
 
     # Synthetic input/output/weight buffers to exercise all programs cleanly
     buffers["test.x_k"] = {"dtype": "bf16", "shape": ["tokens", HIDDEN_SIZE], "kind": "input"}
