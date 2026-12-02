@@ -13,7 +13,8 @@
 //      paged FP8 E4M3 full attention for speculative verify (QLEN=8, PAGE=64 == BN=64).
 //      - 3 CTAs/SM (REG<=168, STACK:0, SMEM:33280 B), hardware ldmatrix K/V + direct-reg Q
 //      - Proportional dynamic split-K across sequences (grid=[total_splits, 8, 1], total_splits=41/40)
-//        eliminating uneven-KV stragglers at seqs=4/8 and filling all 320-328 SM slots at seqs=1..8
+//        eliminating uneven-KV stragglers at seqs=4/8 and filling all 320-328 SM slots at seqs=1..8;
+//        seqs>8 take total_splits=4*seqs and a table recomputed from SeqLens (locate_split)
 //      - Early PDL K0+V0 prefetch for bulk pages BEFORE griddepcontrol.wait (overlaps attn_prologue!)
 //   3. kern_attn_verify_combine_dyn (4-warp float4 PDL dynamic split-KV combine + Gate + Sink)
 //      and kern_attn_verify_combine_s{4,5,8,9,10,16,17,20,32,41} (1-warp float4 PDL combine).
@@ -353,6 +354,58 @@ __device__ __forceinline__ float col_reduce_sum8(float v) {
   v += __shfl_xor_sync(0xffffffffu, v, 8);
   v += __shfl_xor_sync(0xffffffffu, v, 16);
   return v;
+}
+
+// Above 8 seqs the split table does not fit the 8-entry arrays below; it is recomputed from SeqLens instead.
+// Seq r gets min(41, 1 + floor(spare * pages_r / sum_pages)) splits, in seq order; CTAs past the last one exit.
+constexpr int kMaxSeqSplits = 41;
+
+struct SplitBudget {
+  int sum_pages;
+  int spare;
+};
+
+struct SplitPlan {
+  int req;
+  int split;
+  int num_splits;
+  int n_pages;
+};
+
+__device__ __forceinline__ int seq_pages(const int32_t* __restrict__ SeqLens, int r) {
+  const int sl = SeqLens[r];
+  return (sl > 0) ? ((sl + kPage - 1) >> 6) : 0;
+}
+
+__device__ __forceinline__ SplitBudget split_budget(const int32_t* __restrict__ SeqLens, int seqs, int total_splits) {
+  int sum_pages = 0;
+  int active = 0;
+  for (int r = 0; r < seqs; ++r) {
+    const int p = seq_pages(SeqLens, r);
+    sum_pages += p;
+    active += (p > 0) ? 1 : 0;
+  }
+  return {sum_pages, total_splits - active};
+}
+
+__device__ __forceinline__ int seq_splits(int pages, SplitBudget b) {
+  if (pages <= 0) return 0;
+  const int extra = (b.spare > 0 && b.sum_pages > 0)
+      ? static_cast<int>((static_cast<int64_t>(b.spare) * pages) / b.sum_pages) : 0;
+  return min(1 + extra, kMaxSeqSplits);
+}
+
+__device__ __forceinline__ SplitPlan locate_split(
+    const int32_t* __restrict__ SeqLens, int seqs, int total_splits, int gsplit) {
+  const SplitBudget b = split_budget(SeqLens, seqs, total_splits);
+  int rem = gsplit;
+  for (int r = 0; r < seqs; ++r) {
+    const int p = seq_pages(SeqLens, r);
+    const int ns = seq_splits(p, b);
+    if (rem < ns) return {r, rem, ns, p};
+    rem -= ns;
+  }
+  return {-1, 0, 0, 0};
 }
 
 // Deterministic exact-integer proportional split allocation across seqs (1..8) into SMEM sh_sp[8], sh_np[8].
@@ -825,7 +878,7 @@ extern "C" __global__ void __launch_bounds__(kThreads, 3) kern_attn_swa_verify_s
 // ---------------------------------------------------------------------------
 // 2. Full Attention Verify Dynamic Split-KV Kernel (SM120, 3 CTAs/SM, PDL + ldmatrix)
 // Grid: [total_splits, 8 (kv_heads), 1], Block: [128, 1, 1]
-// Proportionally allocates total_splits (41 for seqs==1, 40 for seqs>=2) across
+// Proportionally allocates total_splits (41 for seqs==1, 40 for seqs 2..8, 4*seqs above) across
 // active sequences in proportion to page count (eliminating uneven-KV stragglers!).
 // ---------------------------------------------------------------------------
 extern "C" __global__ void __launch_bounds__(kThreads, 3) kern_attn_full_verify_split(
@@ -860,6 +913,23 @@ extern "C" __global__ void __launch_bounds__(kThreads, 3) kern_attn_full_verify_
   if (seqs <= 1) {
     const int sl = SeqLens[0];
     n_pages = (sl > 0) ? ((sl + kPage - 1) >> 6) : 0;
+  } else if (seqs > 8) {
+    SplitPlan* sh_plan = reinterpret_cast<SplitPlan*>(&smem.m[0][0]);
+    if (tid == 0) {
+      *sh_plan = locate_split(SeqLens, seqs, total_splits, gsplit);
+    }
+    __syncthreads();
+    const SplitPlan plan = *sh_plan;
+    __syncthreads();
+    if (plan.req < 0) {
+      asm volatile("griddepcontrol.wait;" ::: "memory");
+      asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+      return;
+    }
+    req = plan.req;
+    split = plan.split;
+    num_splits = plan.num_splits;
+    n_pages = plan.n_pages;
   } else {
     int* sh_sp = reinterpret_cast<int*>(&smem.m[0][0]);
     int* sh_np = reinterpret_cast<int*>(&smem.m[0][8]);
@@ -1319,6 +1389,8 @@ extern "C" __global__ void __launch_bounds__(32) kern_attn_verify_combine_dyn(
   int ns = total_splits;
   if (seqs <= 1) {
     ns = (SeqLens[0] > 0) ? total_splits : 0;
+  } else if (seqs > 8) {
+    ns = seq_splits(seq_pages(SeqLens, req), split_budget(SeqLens, seqs, total_splits));
   } else {
     if (lane == 0) {
       compute_dyn_splits_smem(SeqLens, seqs, total_splits, sh_sp, sh_np);

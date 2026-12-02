@@ -107,7 +107,7 @@ flags = "plain"
 includes = []
 
 [kernels."rel_verify_sm120"]
-sha256 = "9ceb06a6fdb93c13d0d528e98b8304878275b967e14839d2dde565393be96884"
+sha256 = "3b73fb3d0f6a16fcb67d1479ae1d39f2115df80c5f26b4e39591ebd3599176cb"
 milestone = "M3"
 source = "source/rel_verify_sm120.cu"
 flags = "plain"

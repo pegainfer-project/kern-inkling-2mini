@@ -62,6 +62,9 @@ VISIT_TO_SWA_IDX = {
     for idx, v in enumerate(v for v in range(NUM_VISITS) if v not in VISIT_TO_FULL_IDX)
 }
 
+FULL_VERIFY_TABLE_SEQS = 8  # rel_verify_sm120 keeps the per-seq split table in 8-entry smem arrays up to here
+FULL_VERIFY_SPLIT_BANDS = ((FULL_VERIFY_TABLE_SEQS + 1, 128, 4), (129, None, 2))  # above it: seqs lo..hi -> S * seqs splits
+
 DEFAULT_CONTEXT = 1048576 + PAGE  # 1,048,640 (headroom for MTP rows=8)
 DEFAULT_PAGE_COLUMNS = DEFAULT_CONTEXT // PAGE + 1  # 16,385
 
@@ -1107,6 +1110,8 @@ def register_ops(
     # Full Verify: SM120 CUDA 2-phase bulk+tail proportional dynamic split-KV + 4-warp float4 PDL combine.
     # Total splits = 41 (seqs<=1 -> 328 CTAs) or 40 (seqs>=2 -> 320 CTAs): exact 1-wave fill on 110-SM PRO 5000
     # (3 CTAs/SM = 330 slots), dynamically balanced across sequences to eliminate uneven-KV stragglers!
+    # Above FULL_VERIFY_TABLE_SEQS seqs: S splits per seq by FULL_VERIFY_SPLIT_BANDS (~512 splits in all at the
+    # band tops; total_splits is a var expression, packed).
     full_verify_split_params = [
         "in buffer<bf16>", "in state", "in buffer<bf16>",
         "in buffer<i32>", "in buffer<i32>",
@@ -1118,45 +1123,59 @@ def register_ops(
         "in buffer<i32>", "out buffer<bf16>",
         "i32", "i32", "i32", "i32",
     ]
-    full_verify_launches: list[dict[str, Any]] = []
-    for total_splits, when_cond in (
+
+    def full_verify_pair(grid_x: Any, total: dict[str, Any], split_tail: str, when_cond: dict[str, Any]):
+        split = {
+            "module": "rel_verify_sm120",
+            "entry": "kern_attn_full_verify_split",
+            "params": [*full_verify_split_params[:-1], split_tail],
+            "grid": [grid_x, 8, 1],
+            "block": [128, 1, 1],
+            "pdl": True,
+            "args": [
+                {"param": 0}, {"param": 1}, {"param": 2},
+                {"param": 5}, {"param": 6},
+                {"scratch": "o_part"}, {"scratch": "lse_part"},
+                {"param": 8}, _i32(page_columns), {"param": 11}, {"param": 12},
+                total,
+            ],
+            "when": when_cond,
+        }
+        combine = {
+            "module": "rel_verify_sm120",
+            "entry": "kern_attn_verify_combine_dyn",
+            "params": [*full_verify_comb_dyn_params[:-1], split_tail],
+            "grid": ["tokens", HEADS, 1],
+            "block": [32, 1, 1],
+            "args": [
+                {"scratch": "o_part"}, {"scratch": "lse_part"},
+                {"param": 3}, {"param": 4}, {"param": 6}, {"param": 7},
+                {"param": 8}, {"param": 9}, {"param": 10}, total,
+            ],
+            "pdl": True,
+            "when": when_cond,
+        }
+        return [split, combine]
+
+    many = max_seqs > FULL_VERIFY_TABLE_SEQS
+    fixed_bands = (
         (41, {"var": "seqs", "max": 1}),
-        (40, {"var": "seqs", "min": 2}),
-    ):
-        full_verify_launches.append(
-            {
-                "module": "rel_verify_sm120",
-                "entry": "kern_attn_full_verify_split",
-                "params": full_verify_split_params,
-                "grid": [total_splits, 8, 1],
-                "block": [128, 1, 1],
-                "pdl": True,
-                "args": [
-                    {"param": 0}, {"param": 1}, {"param": 2},
-                    {"param": 5}, {"param": 6},
-                    {"scratch": "o_part"}, {"scratch": "lse_part"},
-                    {"param": 8}, _i32(page_columns), {"param": 11}, {"param": 12},
-                    _i32(total_splits),
-                ],
-                "when": when_cond,
-            }
-        )
-        full_verify_launches.append(
-            {
-                "module": "rel_verify_sm120",
-                "entry": "kern_attn_verify_combine_dyn",
-                "params": full_verify_comb_dyn_params,
-                "grid": ["tokens", HEADS, 1],
-                "block": [32, 1, 1],
-                "args": [
-                    {"scratch": "o_part"}, {"scratch": "lse_part"},
-                    {"param": 3}, {"param": 4}, {"param": 6}, {"param": 7},
-                    {"param": 8}, {"param": 9}, {"param": 10}, _i32(total_splits),
-                ],
-                "pdl": True,
-                "when": when_cond,
-            }
-        )
+        (40, {"var": "seqs", "min": 2, **({"max": FULL_VERIFY_TABLE_SEQS} if many else {})}),
+    )
+    many_bands = [(lo, hi, s) for lo, hi, s in FULL_VERIFY_SPLIT_BANDS if lo <= max_seqs]
+    full_verify_launches = [
+        *(l for total, when_cond in fixed_bands for l in full_verify_pair(total, _i32(total), "i32", when_cond)),
+        *(
+            l
+            for lo, hi, s in many_bands
+            for l in full_verify_pair(
+                _mul("seqs", s),
+                {"pack": {"size": 4, "fields": [{"at": 0, "expr": _mul("seqs", s)}]}},
+                "bytes<4>",
+                {"var": "seqs", "min": lo, **({"max": hi} if hi is not None and hi < max_seqs else {})},
+            )
+        ),
+    ]
     ops["attn_full_verify"] = {
         "params": full_if_params,
         "impl": {
