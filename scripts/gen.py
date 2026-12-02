@@ -30,6 +30,7 @@ DEFAULT_KV_SCALES = ROOT / "results" / "kv-scales.json"
 H = loop_manifest.H  # 2304
 VOCAB = loop_manifest.VOCAB  # 201024
 UNPADDED_VOCAB = loop_manifest.UNPADDED_VOCAB  # 200058
+TOPK_CAP = 256  # kCap in source/teacher_topk.cu
 EPS = loop_manifest.EPS  # 1e-6
 
 
@@ -135,6 +136,7 @@ def build_manifest(
     sms: int = 110,
     shared_mem: int = 101376,
     tc_bulk_keys: int = attn_manifest.TC_BULK_KEYS,
+    teacher_k: int = 0,
 ) -> dict[str, Any]:
     max_tokens = max(chunk, max_seqs * 8)
     target_sm = {"sms": sms}
@@ -506,19 +508,22 @@ def build_manifest(
         ],
     }
 
-    # 7. Prefill program (groups=1, rows=tokens)
-    _, pre_tail = dspark_manifest.emit_prefill_capture(m, layout, taps_buf="aux_hidden")
-    pre_calls = build_target_body("prefill")
-    pre_calls.extend(
-        loop_manifest.emit_post_loop_calls(
-            max_tokens,
-            mode="prefill",
-            capture_aux=True,
-            aux_buf="aux_hidden",
-            sampling_hook=[sample_call],
+    # 7. Prefill program (groups=1, rows=tokens); a teacher bundle's prefill is the teacher forward
+    if teacher_k:
+        pre_calls = build_target_body("prefill") + emit_teacher_calls(m, kernels_dir, max_tokens, teacher_k)
+    else:
+        _, pre_tail = dspark_manifest.emit_prefill_capture(m, layout, taps_buf="aux_hidden")
+        pre_calls = build_target_body("prefill")
+        pre_calls.extend(
+            loop_manifest.emit_post_loop_calls(
+                max_tokens,
+                mode="prefill",
+                capture_aux=True,
+                aux_buf="aux_hidden",
+                sampling_hook=[sample_call],
+            )
         )
-    )
-    pre_calls.extend(pre_tail)
+        pre_calls.extend(pre_tail)
     m["programs"]["prefill"] = {"batch": {"groups": 1, "rows": "tokens"}, "calls": pre_calls}
 
     # 8. Decode program (groups=max_seqs, rows=1, graph=true)
@@ -583,6 +588,96 @@ def build_manifest(
     )
 
     return attn_manifest.prune_unused(m)
+
+
+def emit_teacher_calls(m: dict[str, Any], kernels_dir: Path, max_tokens: int, k: int) -> list[dict[str, Any]]:
+    """Every row of a prefill chunk as a distillation target: the four taps in `aux_hidden` and the
+    full-vocab top-`k` of the sampling distribution (softcap, padded vocab masked, T=1) as
+    `t.ids` / `t.logp` (log-softmax) / `t.mass` (probability the k ids cover)."""
+    if not 1 <= k <= TOPK_CAP:
+        raise ValueError(f"--teacher {k}: teacher_topk takes 1..={TOPK_CAP}")
+    if VOCAB % 4:
+        raise ValueError(f"vocab {VOCAB}: teacher_topk reads float4 rows")
+    loop_manifest.register_modules(m["modules"], kernels_dir, ("teacher_topk",))
+    m["buffers"].update(
+        {
+            "t.logits": {"dtype": "f32", "shape": ["tokens", VOCAB], "kind": "workspace"},
+            "t.ids": {"dtype": "i32", "shape": ["tokens", k], "kind": "output"},
+            "t.logp": {"dtype": "f32", "shape": ["tokens", k], "kind": "output"},
+            "t.mass": {"dtype": "f32", "shape": ["tokens"], "kind": "output"},
+        }
+    )
+    m["buffers"]["aux_hidden"]["kind"] = "output"
+    rows = {"var": "tokens"}
+
+    def launch(module: str, entry: str, params: list[str], grid: list[Any], block: int) -> dict[str, Any]:
+        return {
+            "params": params,
+            "impl": {
+                "launches": [
+                    {
+                        "module": module,
+                        "entry": entry,
+                        "params": params,
+                        "grid": grid,
+                        "block": [block, 1, 1],
+                        "args": [{"param": j} for j in range(len(params))],
+                    }
+                ]
+            },
+        }
+
+    m["ops"]["teacher_softcap_mask_f32"] = launch(
+        "unembed_sample",
+        "kern_softcap_tanh_mask_f32",
+        ["inout buffer<f32>", "i32", "i32", "i32", "f32"],
+        ["tokens", -(-VOCAB // 1024), 1],
+        256,
+    )
+    m["ops"]["teacher_topk_f32"] = launch(
+        "teacher_topk",
+        "kern_teacher_topk_f32",
+        ["in buffer<f32>", "out buffer<i32>", "out buffer<f32>", "out buffer<f32>", "i32", "i32", "i32"],
+        ["tokens", 1, 1],
+        1024,
+    )
+    return [
+        {
+            "label": "final_attn_res_norm",
+            "op": "attn_res_norm_bf16",
+            "args": [
+                _b("stack"),
+                _b("partial"),
+                _b("c.output_q"),
+                _b("w.final_norm"),
+                _b("final_h"),
+                _i64(max_tokens * H),
+                _i64(max_tokens * H),
+                rows,
+                _i32(H),
+                _i32(4),
+                _i32(1),
+                _f32(EPS),
+                _f32(EPS),
+            ],
+        },
+        {"label": "v48.aux_tap_3", "op": "tap_bf16", "args": [_b("final_h"), _b("aux_hidden"), rows, _i32(H), _i32(4), _i32(3)]},
+        {
+            "label": "teacher.unembed",
+            "op": "unembed_f32",
+            "args": [_b("final_h"), _b("w.unembed"), _b("t.logits"), rows, _i32(VOCAB), _i32(H)],
+        },
+        {
+            "label": "teacher.softcap_mask",
+            "op": "teacher_softcap_mask_f32",
+            "args": [_b("t.logits"), rows, _i32(VOCAB), _i32(UNPADDED_VOCAB), _f32(loop_manifest.SOFTCAP)],
+        },
+        {
+            "label": "teacher.topk",
+            "op": "teacher_topk_f32",
+            "args": [_b("t.logits"), _b("t.ids"), _b("t.logp"), _b("t.mass"), rows, _i32(VOCAB), _i32(k)],
+        },
+    ]
 
 
 def _write_weights_overlay(
@@ -691,6 +786,10 @@ def main() -> None:
         help="SM103 prefill: bulk keys the dense tcgen05 scratch holds (multiple of 128); chunks beyond it "
         "fall back to the mma.sync bulk kernel",
     )
+    ap.add_argument(
+        "--teacher", type=int, default=0, metavar="K",
+        help="teacher bundle for draft distillation: prefill emits every row's taps and full-vocab top-K",
+    )
     args = ap.parse_args()
 
     kernels_dir = args.kernels if args.kernels.is_absolute() else ROOT / args.kernels
@@ -710,6 +809,7 @@ def main() -> None:
         sms=args.sms,
         shared_mem=args.shared_mem,
         tc_bulk_keys=args.tc_bulk_keys,
+        teacher_k=args.teacher,
     )
     write_bundle(manifest, kernels_dir, out_dir, args.checkpoint)
     if attn_manifest.TC_BULK:
