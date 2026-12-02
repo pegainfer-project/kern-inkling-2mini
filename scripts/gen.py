@@ -30,6 +30,7 @@ DEFAULT_KV_SCALES = ROOT / "results" / "kv-scales.json"
 H = loop_manifest.H  # 2304
 VOCAB = loop_manifest.VOCAB  # 201024
 UNPADDED_VOCAB = loop_manifest.UNPADDED_VOCAB  # 200058
+TOPK_CAP = 256  # kCap in source/teacher_topk.cu
 EPS = loop_manifest.EPS  # 1e-6
 
 
@@ -593,6 +594,10 @@ def emit_teacher_calls(m: dict[str, Any], kernels_dir: Path, max_tokens: int, k:
     """Every row of a prefill chunk as a distillation target: the four taps in `aux_hidden` and the
     full-vocab top-`k` of the sampling distribution (softcap, padded vocab masked, T=1) as
     `t.ids` / `t.logp` (log-softmax) / `t.mass` (probability the k ids cover)."""
+    if not 1 <= k <= TOPK_CAP:
+        raise ValueError(f"--teacher {k}: teacher_topk takes 1..={TOPK_CAP}")
+    if VOCAB % 4:
+        raise ValueError(f"vocab {VOCAB}: teacher_topk reads float4 rows")
     loop_manifest.register_modules(m["modules"], kernels_dir, ("teacher_topk",))
     m["buffers"].update(
         {

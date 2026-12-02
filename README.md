@@ -43,6 +43,7 @@ Measured with NVIDIA AIPerf (`chunk=2048`, `max_seqs=8`, DSpark `k=7`, CUDA Grap
   - Layers `20..23`: MXFP8 (`mxfp8_e4m3`, block=32 `ue8m0`)
 - **Unembed & DSpark MTP**:
   - `extern:cublas_bf16_tn_f32` -> FP32 `30.0 * tanh(x / 30.0)` + vocab mask `>= 200058 -> -inf`
+  - The `extern:cublas*` GEMMs run on the host's dlopened `libcublasLt`, whose algorithm choice varies by version. Outputs are bit-identical only under the same version, so pin a versioned CUDA lib directory (e.g. `/usr/local/cuda-13.4/lib64`) rather than `/usr/local/cuda`.
   - 3-layer BF16 bidirectional DSpark drafter (`block_size = 8`, `target_layer_ids = [5, 23, 41, 48]`, `Inkling2MarkovHead` rank-256 `rnn_hidden`)
 
 ## Build & Verify
