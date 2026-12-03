@@ -137,8 +137,9 @@ def build_manifest(
     shared_mem: int = 101376,
     tc_bulk_keys: int = attn_manifest.TC_BULK_KEYS,
     teacher_k: int = 0,
+    block_size: int = dspark_manifest.DSPARK_BLOCK_SIZE,
 ) -> dict[str, Any]:
-    max_tokens = max(chunk, max_seqs * 8)
+    max_tokens = max(chunk, max_seqs * block_size)
     target_sm = {"sms": sms}
     sampling_target = {"sms": sms, "shared_mem": shared_mem}
 
@@ -165,7 +166,7 @@ def build_manifest(
     # 1. Register modules
     loop_manifest.register_modules(modules, kernels_dir)
     moe_meta = moe_manifest.register_modules(modules, kernels_dir)
-    dsl = attn_manifest.register_modules(modules, kernels_dir)
+    dsl = attn_manifest.register_modules(modules, kernels_dir, block_size=block_size)
 
     # 2. Register states
     attn_manifest.register_states(states)
@@ -190,6 +191,7 @@ def build_manifest(
         chunk=chunk,
         context=context,
         page_columns=page_columns,
+        block_size=block_size,
     )
 
     buffers["token_ids"] = {
@@ -235,6 +237,7 @@ def build_manifest(
         max_tokens=max_tokens,
         context=context,
         tc_bulk_keys=tc_bulk_keys,
+        block_size=block_size,
     )
 
     layout = dspark_manifest.DsparkTargetLayout(
@@ -254,6 +257,7 @@ def build_manifest(
         valid_buf="valid",
         dspark_k_scale=dspark_k_scale,
         dspark_v_scale=dspark_v_scale,
+        block_size=block_size,
     )
     loaded = dspark_manifest.register_ops(
         m,
@@ -424,6 +428,7 @@ def build_manifest(
                 stride_k=kv_stride,
                 stride_v=kv_stride,
                 max_seqs=max_seqs,
+                block_size=block_size,
             )
 
             ks_v, vs_v = scales[v]
@@ -446,6 +451,7 @@ def build_manifest(
                 stride_gate=stride_gate,
                 stride_sink=stride_sink,
                 max_seqs=max_seqs,
+                block_size=block_size,
             )
 
             calls.append(
@@ -463,6 +469,7 @@ def build_manifest(
                 _b("attn.proj"),
                 _b("attn_out"),
                 max_seqs=max_seqs,
+                block_size=block_size,
             )
 
             calls.extend(pre_mlp)
@@ -486,6 +493,7 @@ def build_manifest(
                 _b("attn_out"),
                 _b("partial"),
                 max_seqs=max_seqs,
+                block_size=block_size,
             )
             if v == 5:
                 calls.append(post_mlp[-1])
@@ -541,7 +549,7 @@ def build_manifest(
     dec_calls.extend(dec_tail)
     m["programs"]["decode"] = {"batch": {"groups": max_seqs, "rows": 1}, "graph": True, "calls": dec_calls}
 
-    # 9. Round program (groups=max_seqs, rows=8, graph=true)
+    # 9. Round program (groups=max_seqs, rows=block_size, graph=true)
     verify_calls = build_target_body("round")
     verify_calls.extend(
         [
@@ -790,6 +798,11 @@ def main() -> None:
         "--teacher", type=int, default=0, metavar="K",
         help="teacher bundle for draft distillation: prefill emits every row's taps and full-vocab top-K",
     )
+    ap.add_argument(
+        "--block-size", type=int, default=dspark_manifest.DSPARK_BLOCK_SIZE,
+        choices=dspark_manifest.DSPARK_BLOCK_SIZES,
+        help="DSpark round rows per sequence (anchor + drafts); 10 needs the `_b10` / `_q10` kernel builds",
+    )
     args = ap.parse_args()
 
     kernels_dir = args.kernels if args.kernels.is_absolute() else ROOT / args.kernels
@@ -810,6 +823,7 @@ def main() -> None:
         shared_mem=args.shared_mem,
         tc_bulk_keys=args.tc_bulk_keys,
         teacher_k=args.teacher,
+        block_size=args.block_size,
     )
     write_bundle(manifest, kernels_dir, out_dir, args.checkpoint)
     if attn_manifest.TC_BULK:

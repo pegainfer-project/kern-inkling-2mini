@@ -9,6 +9,8 @@
 #include <cuda_bf16.h>
 #include <cstdint>
 
+#include "spec_rows.cuh"
+
 using bf16 = __nv_bfloat16;
 
 constexpr int kVec = 8;
@@ -468,9 +470,9 @@ extern "C" __global__ void __launch_bounds__(kThreads) kern_sconv_static_verify(
   const int col = (blockIdx.y * kThreads + threadIdx.x) * kVec;
   if (col >= C) return;
 
-  const int seq = row >> 3;
-  const int r = row & 7;
-  const int bos = seq << 3;
+  const int seq = SPEC_SEQ_OF(row);
+  const int r = SPEC_ROW_IN_SEQ(row);
+  const int bos = SPEC_FIRST_ROW(seq);
   const int line = lines[seq];
   const int vflag = valid[row];
 
@@ -543,9 +545,9 @@ extern "C" __global__ void __launch_bounds__(kThreads) kern_sconv_static_mlp_ver
   const int col = (blockIdx.y * kThreads + threadIdx.x) * kVec;
   if (col >= C) return;
 
-  const int seq = row >> 3;
-  const int r = row & 7;
-  const int bos = seq << 3;
+  const int seq = SPEC_SEQ_OF(row);
+  const int r = SPEC_ROW_IN_SEQ(row);
+  const int bos = SPEC_FIRST_ROW(seq);
   const int line = lines[seq];
   const int vflag = valid[row];
 
@@ -747,9 +749,9 @@ extern "C" __global__ void __launch_bounds__(kThreads) kern_sconv_dynamic_verify
   const int col = threadIdx.x * kVec;
   if (col >= C) return;
 
-  const int seq = row >> 3;
-  const int r = row & 7;
-  const int bos = seq << 3;
+  const int seq = SPEC_SEQ_OF(row);
+  const int r = SPEC_ROW_IN_SEQ(row);
+  const int bos = SPEC_FIRST_ROW(seq);
   const int line = lines[seq];
   const int vflag = valid[row];
   const int64_t p = pos[row];
@@ -818,9 +820,9 @@ extern "C" __global__ void __launch_bounds__(kThreads) kern_sconv_spec_commit_al
 
   const int line = lines[seq];
   int nacc = accepted[seq];
-  const int vflag = valid[seq << 3];
+  const int vflag = valid[SPEC_FIRST_ROW(seq)];
   if (line <= 0 || nacc <= 0 || vflag == 0) return;
-  if (nacc > 8) nacc = 8;
+  if (nacc > kSpecRows) nacc = kSpecRows;
 
   constexpr int kWidths[4] = {1024, 1024, 2304, 2304};
   constexpr int64_t kHistOff[4] = {0LL, 6144LL, 12288LL, 26112LL};
@@ -829,7 +831,7 @@ extern "C" __global__ void __launch_bounds__(kThreads) kern_sconv_spec_commit_al
   char* visit_state = static_cast<char*>(seq_state)
       + (int64_t)line * kSeqStateBytes
       + (int64_t)visit * kSconvVisitBytes;
-  const int64_t visit_raw_base = (int64_t)visit * max_seqs * 8 * kVerifyRawRowElems;
+  const int64_t visit_raw_base = (int64_t)visit * max_seqs * kSpecRows * kVerifyRawRowElems;
 
   asm volatile("griddepcontrol.wait;" ::: "memory");
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
@@ -846,7 +848,7 @@ extern "C" __global__ void __launch_bounds__(kThreads) kern_sconv_spec_commit_al
         if (src_r < 0) {
           v[j].load(hist + (int64_t)(src_r + 3) * C + col);
         } else {
-          const int row = (seq << 3) + src_r;
+          const int row = SPEC_FIRST_ROW(seq) + src_r;
           v[j].load(verify_raw + visit_raw_base + (int64_t)row * kVerifyRawRowElems + kRawOff[s] + col);
         }
       }
