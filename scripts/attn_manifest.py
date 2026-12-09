@@ -65,7 +65,11 @@ VISIT_TO_SWA_IDX = {
 }
 
 FULL_VERIFY_TABLE_SEQS = 8  # rel_verify_sm120 keeps the per-seq split table in 8-entry smem arrays up to here
-FULL_VERIFY_SPLIT_BANDS = ((FULL_VERIFY_TABLE_SEQS + 1, 128, 7), (129, None, 2))  # above it: seqs lo..hi -> S * seqs splits
+FULL_VERIFY_SPLIT_BANDS = (  # above it: seqs lo..hi -> S * seqs splits
+    (FULL_VERIFY_TABLE_SEQS + 1, 64, 7),
+    (65, 128, 4),
+    (129, None, 2),
+)
 FULL_VERIFY_CTAS_PER_SM = 3  # `kern_attn_full_verify_split` occupancy
 FULL_VERIFY_MAX_SPLITS = 64  # combine_dyn reads at most two splits per lane
 
