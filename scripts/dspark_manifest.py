@@ -26,7 +26,8 @@ DSPARK_HEAD_DIM = 128
 DSPARK_LAYERS = 3
 DSPARK_LOCAL_LAYERS = (0, 2)
 DSPARK_SWA_WINDOW = 1024
-DSPARK_BLOCK_SIZE = 8
+DSPARK_BLOCK_SIZE = 8  # default round: anchor + 7 drafts
+DSPARK_BLOCK_SIZES = (8, 10, 12, 16)  # anchor + drafts; non-default sizes use `_b{n}` kernel variants
 DSPARK_NUM_SPEC = DSPARK_BLOCK_SIZE - 1
 DSPARK_MARKOV_RANK = 256
 DSPARK_RMS_EPS = 1e-6
@@ -50,6 +51,13 @@ VEC_SAMPLING = 4
 
 def ceil_div(a: int, b: int) -> int:
     return -(-a // b)
+
+
+def block_suffix(block_size: int) -> str:
+    """Module suffix of kernels compiled for `block_size` round rows (none for the default 8)."""
+    if block_size not in DSPARK_BLOCK_SIZES:
+        raise ValueError(f"DSpark block size {block_size}: kernels are built for {DSPARK_BLOCK_SIZES}")
+    return "" if block_size == DSPARK_BLOCK_SIZE else f"_b{block_size}"
 
 
 @dataclass(frozen=True)
@@ -92,6 +100,15 @@ class DsparkTargetLayout:
     max_seqs: int = 8
     rs_verify: bool = True
     valid_buf: str = "valid"
+    block_size: int = DSPARK_BLOCK_SIZE
+
+    @property
+    def num_spec(self) -> int:
+        return self.block_size - 1
+
+    @property
+    def suffix(self) -> str:
+        return block_suffix(self.block_size)
 
 
 # ---------------------------------------------------------------------------
@@ -145,6 +162,11 @@ def build_m4_kernels(
         ("spec_sampling", "sampling", [f"-I{fi_inc}"]),
         ("spec_sample_glue", "sample_glue", []),
         ("spec_state_commit", "spec_state_commit", []),
+        *(
+            (f"spec_round{block_suffix(bs)}", "spec_round", [f"-DDSPARK_BLOCK={bs}"])
+            for bs in DSPARK_BLOCK_SIZES
+            if bs != DSPARK_BLOCK_SIZE
+        ),
     ]
 
     spec_path = out / "spec_build.json"
@@ -367,6 +389,45 @@ def build_m4_kernels(
             {},
         ),
     ]
+    for bs in DSPARK_BLOCK_SIZES:
+        if bs == DSPARK_BLOCK_SIZE:
+            continue
+        suf, ns = block_suffix(bs), bs - 1
+        triton_specs += [
+            (
+                f"dspark_ctx_store_ring_commit{suf}",
+                dspark_py._dspark_ctx_store_ring_kernel,
+                f"*bf16,*i64,*i32,*i32,*i32,*fp8e4nv,fp32,fp32,i64,i64,i32,0,1,1024,{bs},1024",
+                4,
+                {},
+            ),
+            (f"dspark_skip_anchor{suf}", markov_py._skip_anchor_reorder_kernel, f"*bf16,*bf16,2304,{bs},1024", 4, {}),
+            (f"dspark_markov_ctx_concat{suf}", markov_py._markov_ctx_concat_kernel, f"*bf16,*bf16,*bf16,2304,{ns},1024", 4, {}),
+            (
+                f"dspark_markov_gate_add{suf}",
+                markov_py._markov_gate_add_kernel,
+                f"*fp32,*fp32,*bf16,*bf16,*bf16,i32,{ns},256",
+                2,
+                {},
+            ),
+            (
+                f"dspark_add_softcap_mask{suf}",
+                markov_py._add_softcap_mask_kernel,
+                f"*bf16,*bf16,*bf16,*bf16,i32,fp32,{ns},201024,200058,1024",
+                4,
+                {},
+            ),
+        ]
+        triton_specs += [
+            (
+                f"dspark_ctx_store_paged_commit{'' if page_sz == 64 else f'_p{page_sz}'}{suf}",
+                dspark_py._dspark_ctx_store_paged_kernel,
+                f"*bf16,*i32,*i32,*i32,*fp8e4nv,fp32,fp32,i64,i64,i64,i64,i64,i64,i32,{page_sz},1,{bs},1024",
+                4,
+                {},
+            )
+            for page_sz in (64, 128)
+        ]
     paged_div16 = {(i,): [["tt.divisibility", 16]] for i in (0, 1, 2, 3, 6, 11, 12, 13, 15, 16, 17, 18, 19, 20)}
     for page_sz in (64, 128):
         suf = "" if page_sz == 64 else f"_p{page_sz}"
@@ -993,6 +1054,13 @@ _var = lambda n: {"var": n}
 _expr = lambda x: {"expr": x}
 
 
+def _seqs_band(lo: int, hi: int | None) -> dict | None:
+    """`when` for lo <= seqs <= hi (hi None: unbounded); None if the band is empty."""
+    if hi is not None and hi < lo:
+        return None
+    return {"var": "seqs", **({"min": lo} if lo > 1 else {}), **({"max": hi} if hi is not None else {})}
+
+
 def register_modules(
     m: dict,
     kernels_dir: Path,
@@ -1006,6 +1074,7 @@ def register_modules(
         keep_dsl = set(dsl["modules"])
     else:
         suf = "" if layout.page_size == 64 else f"_p{layout.page_size}"
+        bsuf = layout.suffix
         keep_dsl = {
             "dspark_mix_rmsnorm",
             "dspark_qk_norm_rope",
@@ -1015,25 +1084,33 @@ def register_modules(
             "dspark_add_rms_norm",
             "dspark_ctx_store_ring_prefill",
             "dspark_ctx_store_ring_decode",
-            "dspark_ctx_store_ring_commit",
+            f"dspark_ctx_store_ring_commit{bsuf}",
             f"dspark_ctx_store_paged_direct{suf}",
-            f"dspark_ctx_store_paged_commit{suf}",
-            "dspark_skip_anchor",
-            "dspark_markov_ctx_concat",
+            f"dspark_ctx_store_paged_commit{suf}{bsuf}",
+            f"dspark_skip_anchor{bsuf}",
+            f"dspark_markov_ctx_concat{bsuf}",
             "dspark_markov_add_bias",
             "dspark_markov_state_concat",
-            "dspark_markov_gate_add",
+            f"dspark_markov_gate_add{bsuf}",
         }
+        if bsuf and not (layout.num_kv_splits > 1 and layout.page_size == 64):
+            raise ValueError(f"block size {layout.block_size} needs the CUDA split-KV drafter attention (page 64, splits > 1)")
         if layout.num_kv_splits <= 1:
             keep_dsl.add(f"dspark_attn_paged_direct{suf}")
         elif layout.page_size != 64:
             keep_dsl.add(f"dspark_attn_paged_partial{suf}")
             keep_dsl.add("dspark_attn_combine_16")
+    other_spec_rounds = (
+        set()
+        if layout is None
+        else {f"spec_round{block_suffix(bs)}" for bs in DSPARK_BLOCK_SIZES} - {f"spec_round{layout.suffix}"}
+    )
     for name, info in dsl["modules"].items():
         if name in keep_dsl:
             modules[name] = {"source": info["source"], "sha256": info["sha256"]}
     for name, info in spec["modules"].items():
-        modules[name] = {"source": info["source"], "sha256": info["sha256"]}
+        if name not in other_spec_rounds:
+            modules[name] = {"source": info["source"], "sha256": info["sha256"]}
     return {"dsl": dsl, "spec": spec}
 
 
@@ -1279,6 +1356,8 @@ def register_ops(
     loaded = register_modules(m, kernels_dir, layout)
     dsl = loaded["dsl"]["modules"]
     spec = loaded["spec"]
+    bsuf, block, num_spec = layout.suffix, layout.block_size, layout.num_spec
+    spec_round_mod = f"spec_round{bsuf}"
     buffers = m.setdefault("buffers", {})
     ops = m.setdefault("ops", {})
     states = m.setdefault("states", {})
@@ -1381,8 +1460,8 @@ def register_ops(
 
     # Round inputs & outputs
     buf("d.anchor", "i64", ["seqs"], "input", fill="token", domain={"min": 0, "max": VOCAB_UNPADDED - 1})
-    buf("verify_tokens", "i64", ["seqs", DSPARK_BLOCK_SIZE], "output", fill="tokens", domain={"min": 0, "max": VOCAB_UNPADDED - 1})
-    buf("accepted", "i32", ["seqs"], "output", fill="count", domain={"min": 1, "max": DSPARK_BLOCK_SIZE})
+    buf("verify_tokens", "i64", ["seqs", block], "output", fill="tokens", domain={"min": 0, "max": VOCAB_UNPADDED - 1})
+    buf("accepted", "i32", ["seqs"], "output", fill="count", domain={"min": 1, "max": block})
 
     # Workspaces
     if layout.taps_buf not in buffers:
@@ -1402,21 +1481,21 @@ def register_ops(
     elif layout.num_kv_splits <= 1:
         buf("d.attn_lse_part", "f32", [1])
     buf("d.act", "bf16", ["tokens", DSPARK_INTER])
-    buf("d.step_hidden", "bf16", ["seqs", DSPARK_NUM_SPEC, DSPARK_HIDDEN])
-    buf("d.base_logits", "bf16", ["seqs", DSPARK_NUM_SPEC, VOCAB_PADDED])
-    buf("d.markov_ctx_in", "bf16", ["seqs", DSPARK_NUM_SPEC, 2 * DSPARK_HIDDEN])
-    buf("d.markov_ctx", "f32", ["seqs", DSPARK_NUM_SPEC, 3 * DSPARK_MARKOV_RANK])
+    buf("d.step_hidden", "bf16", ["seqs", num_spec, DSPARK_HIDDEN])
+    buf("d.base_logits", "bf16", ["seqs", num_spec, VOCAB_PADDED])
+    buf("d.markov_ctx_in", "bf16", ["seqs", num_spec, 2 * DSPARK_HIDDEN])
+    buf("d.markov_ctx", "f32", ["seqs", num_spec, 3 * DSPARK_MARKOV_RANK])
     buf("d.markov_state", "bf16", ["seqs", DSPARK_MARKOV_RANK])
     buf("d.markov_in", "bf16", ["seqs", 2 * DSPARK_MARKOV_RANK])
     buf("d.markov_state_part", "f32", ["seqs", 3 * DSPARK_MARKOV_RANK])
     buf("d.markov_latent", "bf16", ["seqs", DSPARK_MARKOV_RANK])
     buf("d.argmax_pmax", "f32", ["seqs", 220])
     buf("d.argmax_pidx", "i32", ["seqs", 220])
-    buf("d.draft", "i64", ["seqs", DSPARK_NUM_SPEC])
+    buf("d.draft", "i64", ["seqs", num_spec])
     if layout.rs_verify:
-        buf("d.rs.y", "bf16", ["seqs", DSPARK_NUM_SPEC, VOCAB_PADDED])
-        buf("d.rs.logq", "f32", ["seqs", DSPARK_NUM_SPEC])
-        buf("d.rs.lse2", "f32", ["seqs", DSPARK_NUM_SPEC])
+        buf("d.rs.y", "bf16", ["seqs", num_spec, VOCAB_PADDED])
+        buf("d.rs.logq", "f32", ["seqs", num_spec])
+        buf("d.rs.lse2", "f32", ["seqs", num_spec])
         buf("d.rs.pz", "f32", ["seqs", 220])
         buf("d.rs.pm", "f32", ["seqs", 220])
         buf("d.rs.ps", "f32", ["seqs", 220])
@@ -1440,9 +1519,10 @@ def register_ops(
     _gemm_op(ops, "dspark_gemm_bf16", "extern:cublaslt_bf16_tn", "bf16")
     _gemm_op(ops, "dspark_gemm_bf16_f32", "extern:cublas_bf16_tn_f32", "f32")
 
-    # SM120 W8A16 FP8 draft lm_head GEMM (M = 7*seqs, N = 201024, K = 2304). M <= 16 keeps A in registers across
-    # N tiles (2 CTAs per SM).
+    # SM120 W8A16 FP8 draft lm_head GEMM (M = num_spec*seqs, N = 201024, K = 2304): the smallest M tile that holds M.
+    # M <= 16 runs the A-in-registers build (2 CTAs per SM).
     _p7 = [{"param": j} for j in range(7)]
+    lm_m16, lm_m32 = (m_cap // num_spec for m_cap in (16, 32))
     _fp8_lm_head_params = [
         "in buffer<bf16>",
         "in buffer<fp8e4m3>",
@@ -1464,7 +1544,7 @@ def register_ops(
                     "block": [256, 1, 1],
                     "pdl": True,
                     "args": _p7,
-                    "when": {"var": "seqs", "max": 2},
+                    "when": _seqs_band(1, lm_m16),
                 },
                 {
                     "module": "spec_state_commit",
@@ -1474,7 +1554,7 @@ def register_ops(
                     "block": [256, 1, 1],
                     "pdl": True,
                     "args": _p7,
-                    "when": {"var": "seqs", "min": 3, "max": 4},
+                    "when": _seqs_band(lm_m16 + 1, lm_m32),
                 },
                 {
                     "module": "spec_state_commit",
@@ -1484,11 +1564,14 @@ def register_ops(
                     "block": [256, 1, 1],
                     "pdl": True,
                     "args": _p7,
-                    "when": {"var": "seqs", "min": 5},
+                    "when": _seqs_band(lm_m32 + 1, None),
                 },
             ]
         },
     }
+    ops["dspark_lm_head_fp8"]["impl"]["launches"] = [
+        l for l in ops["dspark_lm_head_fp8"]["impl"]["launches"] if l["when"] is not None
+    ]
     # SM120 W8A16 FP8 3-layer DSpark linear projections (tokens = 8*seqs <= 64)
     ops["dspark_proj_fp8"] = {
         "params": _fp8_lm_head_params,
@@ -1707,25 +1790,32 @@ def register_ops(
             ],
         },
     }
+    ctx_m8 = 8 // num_spec  # M = num_spec * seqs
     ops["dspark_markov_ctx_proj_f32"] = {
         "params": _f32_gemm_params,
         "impl": {
             "launches": [
-                {
-                    "module": "spec_state_commit",
-                    "entry": "kern_dspark_gemm_m8_f32_sm120",
-                    "params": _f32_gemm_params,
-                    "grid": [192, 1, 1],
-                    "block": [256, 1, 1],
-                    "pdl": True,
-                    "args": _p6,
-                    "when": {"var": "seqs", "max": 1},
-                },
+                *(
+                    [
+                        {
+                            "module": "spec_state_commit",
+                            "entry": "kern_dspark_gemm_m8_f32_sm120",
+                            "params": _f32_gemm_params,
+                            "grid": [192, 1, 1],
+                            "block": [256, 1, 1],
+                            "pdl": True,
+                            "args": _p6,
+                            "when": {"var": "seqs", "max": ctx_m8},
+                        }
+                    ]
+                    if ctx_m8
+                    else []
+                ),
                 {
                     "entry": "extern:cublas_bf16_tn_f32",
                     "params": _f32_gemm_params,
                     "args": _p6,
-                    "when": {"var": "seqs", "min": 2},
+                    **({"when": {"var": "seqs", "min": ctx_m8 + 1}} if ctx_m8 else {}),
                 },
             ]
         },
@@ -1852,7 +1942,7 @@ def register_ops(
             "i32",
             "f32",
         ],
-        ["seqs", DSPARK_BLOCK_SIZE, 1],
+        ["seqs", block, 1],
         256,
     )
     _cuda_op(
@@ -1945,7 +2035,7 @@ def register_ops(
     _cuda_op(
         ops,
         "spec_splice_verify",
-        "spec_round",
+        spec_round_mod,
         "kern_splice_verify",
         ["in buffer<i64>", "in buffer<i64>", "out buffer<i64>", "i32", "i32"],
         ["seqs", 1, 1],
@@ -1954,7 +2044,7 @@ def register_ops(
     _cuda_op(
         ops,
         "kern_spec_count",
-        "spec_round",
+        spec_round_mod,
         "kern_spec_count",
         ["in buffer<i64>", "in buffer<i64>", "out buffer<i32>", "i32", "i32"],
         ["seqs", 1, 1],
@@ -2156,7 +2246,7 @@ def register_ops(
                 "i32",
                 "i32",
             ],
-            ["seqs", layout.target_n_swa_visits, DSPARK_BLOCK_SIZE],
+            ["seqs", layout.target_n_swa_visits, block],
             128,
         )
 
@@ -2229,10 +2319,11 @@ def register_ops(
         ["tokens", 1, 1],
     )
     for tag in ("prefill", "decode", "commit"):
-        mod_n = f"dspark_ctx_store_ring_{tag}"
+        op_n = f"dspark_ctx_store_ring_{tag}"
+        mod_n = op_n + (bsuf if tag == "commit" else "")
         _triton_op(
             ops,
-            mod_n,
+            op_n,
             dsl[mod_n],
             [
                 "in buffer<bf16>",
@@ -2248,10 +2339,11 @@ def register_ops(
                 "i32",
             ],
             ["tokens", 4, 1],
+            out_mod_name=mod_n,
         )
     suf = "" if layout.page_size == 64 else f"_p{layout.page_size}"
     for tag in ("direct", "commit"):
-        mod_n = f"dspark_ctx_store_paged_{tag}{suf}"
+        mod_n = f"dspark_ctx_store_paged_{tag}{suf}" + (bsuf if tag == "commit" else "")
         _triton_op(
             ops,
             f"dspark_ctx_store_paged_{tag}",
@@ -2327,7 +2419,7 @@ def register_ops(
     ):
         _ring_launches.append(
             {
-                "module": "spec_round",
+                "module": spec_round_mod,
                 "entry": "kern_dspark_attn_ring_split_sm120",
                 "params": _ds_ring_split_params,
                 "grid": [s_cnt, DSPARK_KV_HEADS, "seqs"],
@@ -2343,7 +2435,7 @@ def register_ops(
         )
         _ring_launches.append(
             {
-                "module": "spec_round",
+                "module": spec_round_mod,
                 "entry": f"kern_dspark_attn_paged_combine_s{s_cnt}",
                 "params": _ds_ring_comb_params,
                 "grid": ["tokens", DSPARK_Q_HEADS, 1],
@@ -2426,7 +2518,7 @@ def register_ops(
         ):
             launches.append(
                 {
-                    "module": "spec_round",
+                    "module": spec_round_mod,
                     "entry": "kern_dspark_attn_paged_split_sm120",
                     "params": split_params,
                     "grid": [s_cnt, DSPARK_KV_HEADS, "seqs"],
@@ -2443,7 +2535,7 @@ def register_ops(
             )
             launches.append(
                 {
-                    "module": "spec_round",
+                    "module": spec_round_mod,
                     "entry": f"kern_dspark_attn_paged_combine_s{s_cnt}",
                     "params": comb_params,
                     "grid": ["tokens", DSPARK_Q_HEADS, 1],
@@ -2542,23 +2634,25 @@ def register_ops(
     _triton_op(
         ops,
         "dspark_skip_anchor",
-        dsl["dspark_skip_anchor"],
+        dsl[f"dspark_skip_anchor{bsuf}"],
         ["in buffer<bf16>", "out buffer<bf16>"],
-        [_mul("seqs", DSPARK_NUM_SPEC), ceil_div(DSPARK_HIDDEN, 1024), 1],
+        [_mul("seqs", num_spec), ceil_div(DSPARK_HIDDEN, 1024), 1],
+        out_mod_name=f"dspark_skip_anchor{bsuf}",
     )
     _triton_op(
         ops,
         "dspark_markov_ctx_concat",
-        dsl["dspark_markov_ctx_concat"],
+        dsl[f"dspark_markov_ctx_concat{bsuf}"],
         ["in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>"],
-        [_mul("seqs", DSPARK_NUM_SPEC), ceil_div(DSPARK_HIDDEN, 1024), 1],
+        [_mul("seqs", num_spec), ceil_div(DSPARK_HIDDEN, 1024), 1],
+        out_mod_name=f"dspark_markov_ctx_concat{bsuf}",
     )
     _triton_op(
         ops,
         "dspark_markov_add_bias",
         dsl["dspark_markov_add_bias"],
         ["inout buffer<f32>", "in buffer<f32>"],
-        [_mul("seqs", DSPARK_NUM_SPEC), 1, 1],
+        [_mul("seqs", num_spec), 1, 1],
     )
     _triton_op(
         ops,
@@ -2570,7 +2664,7 @@ def register_ops(
     _triton_op(
         ops,
         "dspark_markov_gate_add",
-        dsl["dspark_markov_gate_add"],
+        dsl[f"dspark_markov_gate_add{bsuf}"],
         [
             "in buffer<f32>",
             "in buffer<f32>",
@@ -2580,10 +2674,11 @@ def register_ops(
             "i32",
         ],
         ["seqs", 1, 1],
+        out_mod_name=f"dspark_markov_gate_add{bsuf}",
     )
 
     # Target verify sampling op
-    rows_max = layout.max_seqs * DSPARK_BLOCK_SIZE
+    rows_max = layout.max_seqs * block
     if layout.target_verify_logits_dtype == "f32":
         ops["verify_softcap_sample"] = verify_softcap_sample_op(
             VOCAB_PADDED,
@@ -2996,8 +3091,9 @@ def emit_round_program(
     lines_buf: str = "d.lines",
     valid_buf: str | None = None,
 ) -> dict:
-    """Assemble `programs['round']` with `batch: {groups: max_seqs, rows: 8}`, `graph: True`."""
+    """Assemble `programs['round']` with `batch: {groups: max_seqs, rows: block_size}`, `graph: True`."""
     taps_name = taps_buf or layout.taps_buf
+    block, num_spec = layout.block_size, layout.num_spec
     calls: list[dict] = list(plan_calls or [])
 
     # 1. Load persistent f_rnn from dspark_state[d.lines[seq]] & embed draft block
@@ -3019,7 +3115,7 @@ def emit_round_program(
             _b(layout.target_embed_norm_buf),
             _b("d.mask_embed"),
             _b("d.h"),
-            _i32(DSPARK_BLOCK_SIZE),
+            _i32(block),
             _i32(DSPARK_HIDDEN),
             _f32(DSPARK_RMS_EPS),
             label="dspark.embed_block",
@@ -3251,7 +3347,7 @@ def emit_round_program(
         )
     )
 
-    # 3. Inkling2MarkovHead 7-step unrolled loop
+    # 3. Inkling2MarkovHead num_spec-step unrolled loop
     calls += [
         _call("dspark_skip_anchor", _b("d.x"), _b("d.step_hidden"), label="markov.skip_anchor"),
         _call(
@@ -3260,7 +3356,7 @@ def emit_round_program(
             _b("d.lm_head_fp8"),
             _b("d.lm_head_fp8_scale"),
             _b("d.base_logits"),
-            _expr(_mul("seqs", DSPARK_NUM_SPEC)),
+            _expr(_mul("seqs", num_spec)),
             _i32(VOCAB_PADDED),
             _i32(DSPARK_HIDDEN),
             label="markov.base_logits",
@@ -3277,7 +3373,7 @@ def emit_round_program(
             _b("d.markov_ctx_in"),
             _b("d.w_ctx"),
             _b("d.markov_ctx"),
-            _expr(_mul("seqs", DSPARK_NUM_SPEC)),
+            _expr(_mul("seqs", num_spec)),
             _i32(3 * DSPARK_MARKOV_RANK),
             _i32(2 * DSPARK_HIDDEN),
             label="markov.ctx_proj",
@@ -3291,10 +3387,10 @@ def emit_round_program(
         ),
     ]
 
-    for step in range(DSPARK_NUM_SPEC):
+    for step in range(num_spec):
         prev_buf = _b("d.anchor") if step == 0 else _b("d.draft")
         prev_off = 0 if step == 0 else step - 1
-        prev_stride = 1 if step == 0 else DSPARK_NUM_SPEC
+        prev_stride = 1 if step == 0 else num_spec
         calls += [
             _call(
                 "dspark_markov_state_concat",
@@ -3350,7 +3446,7 @@ def emit_round_program(
                 _f32(SOFTCAP),
                 _i32(VOCAB_PADDED),
                 _i32(VOCAB_UNPADDED),
-                _i32(DSPARK_NUM_SPEC),
+                _i32(num_spec),
                 label=f"markov.s{step}.fold_sample",
             )
             if layout.rs_verify
@@ -3369,7 +3465,7 @@ def emit_round_program(
                 _f32(SOFTCAP),
                 _i32(VOCAB_PADDED),
                 _i32(VOCAB_UNPADDED),
-                _i32(DSPARK_NUM_SPEC),
+                _i32(num_spec),
                 label=f"markov.s{step}.fold_argmax",
             ),
         ]
@@ -3381,8 +3477,8 @@ def emit_round_program(
             _b("d.anchor"),
             _b("d.draft"),
             _b("d.verify_ids"),
-            _i32(DSPARK_BLOCK_SIZE),
-            _i32(DSPARK_NUM_SPEC),
+            _i32(block),
+            _i32(num_spec),
             label="spec.splice_verify",
         )
     )
@@ -3396,7 +3492,7 @@ def emit_round_program(
                 "spec_sampling",
                 *[_b(n) for n in sampling_names],
                 *[_b("d.sample." + n) for n in sampling_names],
-                _i32(DSPARK_BLOCK_SIZE),
+                _i32(block),
                 label="verify.spec_sampling",
             ),
             _call(
@@ -3409,14 +3505,14 @@ def emit_round_program(
                 *([_b("d.rs.probs")] if layout.rs_verify else []),
                 label="verify.softcap_sample",
             ),
-            *(_rs_verify_calls(DSPARK_BLOCK_SIZE, DSPARK_NUM_SPEC) if layout.rs_verify else []),
+            *(_rs_verify_calls(block, num_spec) if layout.rs_verify else []),
             _call(
                 "kern_spec_count",
                 _b("d.draft"),
                 _b("verify_tokens"),
                 _b("accepted"),
-                _i32(DSPARK_BLOCK_SIZE),
-                _i32(DSPARK_NUM_SPEC),
+                _i32(block),
+                _i32(num_spec),
                 label="spec.count",
             ),
         ]
@@ -3434,7 +3530,7 @@ def emit_round_program(
                 "spec_sampling",
                 *[_b(n) for n in sampling_names],
                 *[_b("d.sample." + n) for n in sampling_names],
-                _i32(DSPARK_BLOCK_SIZE),
+                _i32(block),
                 label="verify.spec_sampling",
             ),
             _call(
@@ -3451,8 +3547,8 @@ def emit_round_program(
                 _b("d.draft"),
                 _b("verify_tokens"),
                 _b("accepted"),
-                _i32(DSPARK_BLOCK_SIZE),
-                _i32(DSPARK_NUM_SPEC),
+                _i32(block),
+                _i32(num_spec),
                 label="spec.count",
             ),
         ]
@@ -3470,9 +3566,9 @@ def emit_round_program(
                 _b("accepted"),
                 _i64(layout.seq_state_stride_bytes),
                 _i64(layout.sconv_off_bytes),
-                _i32(layout.max_seqs * DSPARK_BLOCK_SIZE),
+                _i32(layout.max_seqs * block),
                 _i32(layout.target_sconv_dim),
-                _i32(DSPARK_BLOCK_SIZE),
+                _i32(block),
                 label="spec.conv_commit",
             ),
             _call(
@@ -3484,9 +3580,9 @@ def emit_round_program(
                 _b("accepted"),
                 _i64(layout.seq_state_stride_bytes),
                 _i64(layout.swa_off_bytes),
-                _i32(layout.max_seqs * DSPARK_BLOCK_SIZE),
+                _i32(layout.max_seqs * block),
                 _i32(layout.swa_window),
-                _i32(DSPARK_BLOCK_SIZE),
+                _i32(block),
                 _i32(layout.swa_token_bytes),
                 label="spec.swa_commit",
             ),
@@ -3501,7 +3597,7 @@ def emit_round_program(
             _b(taps_name),
             _b("accepted"),
             _b("d.last_taps"),
-            _i32(DSPARK_BLOCK_SIZE),
+            _i32(block),
             _i32(1),
             _var("tokens"),
             _i32(4 * DSPARK_HIDDEN),
@@ -3531,7 +3627,7 @@ def emit_round_program(
     ]
 
     return {
-        "batch": {"groups": layout.max_seqs, "rows": DSPARK_BLOCK_SIZE},
+        "batch": {"groups": layout.max_seqs, "rows": block},
         "graph": True,
         "calls": calls,
     }
@@ -3588,8 +3684,8 @@ def build_standalone_test_manifest(
             "h": {"dtype": "bf16", "shape": ["tokens", DSPARK_HIDDEN], "kind": "workspace"},
             layout.target_verify_logits_buf: {"dtype": "f32", "shape": ["tokens", VOCAB_PADDED], "kind": "workspace"},
             "next_token": {"dtype": "i64", "shape": ["seqs"], "kind": "output", "fill": "tokens", "domain": {"min": 0, "max": VOCAB_UNPADDED - 1}},
-            layout.target_sconv_raw_buf: {"dtype": "bf16", "shape": [layout.target_n_visits, layout.max_seqs * DSPARK_BLOCK_SIZE, layout.target_sconv_dim], "kind": "workspace"},
-            layout.target_swa_kv_buf: {"dtype": "fp8e4m3", "shape": [layout.target_n_swa_visits, layout.max_seqs * DSPARK_BLOCK_SIZE, 2, DSPARK_KV_HEADS, DSPARK_HEAD_DIM], "kind": "workspace"},
+            layout.target_sconv_raw_buf: {"dtype": "bf16", "shape": [layout.target_n_visits, layout.max_seqs * layout.block_size, layout.target_sconv_dim], "kind": "workspace"},
+            layout.target_swa_kv_buf: {"dtype": "fp8e4m3", "shape": [layout.target_n_swa_visits, layout.max_seqs * layout.block_size, 2, DSPARK_KV_HEADS, DSPARK_HEAD_DIM], "kind": "workspace"},
         },
         "modules": {},
         "ops": {},

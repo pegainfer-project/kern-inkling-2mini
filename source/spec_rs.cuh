@@ -322,23 +322,61 @@ extern "C" __global__ __launch_bounds__(256, 2) void kern_markov_fold_fp8_rs_sam
   asm volatile("griddepcontrol.launch_dependents;\n" ::);
 }
 
+namespace rs {
+__device__ __forceinline__ void sample_final(
+    const float* __restrict__ pkey, const int* __restrict__ pidx, const float* __restrict__ pz,
+    const float* __restrict__ pm, const float* __restrict__ ps, const float* __restrict__ temperature,
+    long long* __restrict__ out, int out_stride, float* __restrict__ logq, float* __restrict__ lse2,
+    float* __restrict__ lqmax, int step, int num_steps, int nb) {
+  asm volatile("griddepcontrol.wait;\n" ::);
+  const long long o = static_cast<long long>(blockIdx.x) * nb + threadIdx.x;
+  SState v = (threadIdx.x < nb) ? SState{pkey[o], pidx[o], pz[o], pm[o], ps[o]} : init();
+  v = block_reduce<256>(v);
+  if (threadIdx.x == 0) {
+    const float l2 = v.m + __log2f(v.s);
+    const long long r = static_cast<long long>(blockIdx.x) * num_steps + step;
+    out[static_cast<long long>(blockIdx.x) * out_stride] = v.idx;
+    logq[r] = temperature[blockIdx.x] > 0.0f ? (v.z2 - l2) * kLn2 : 0.0f;
+    lse2[r] = l2;
+    if (lqmax) lqmax[r] = temperature[blockIdx.x] > 0.0f ? (v.m - l2) * kLn2 : 0.0f;
+  }
+}
+}  // namespace rs
+
 // grid [seqs], block 256. Draft id, log q(x) (natural log) and lse2 (log2-sum-exp2 of y / T * log2e).
 extern "C" __global__ void kern_markov_rs_sample_final_pdl(
     const float* __restrict__ pkey, const int* __restrict__ pidx, const float* __restrict__ pz,
     const float* __restrict__ pm, const float* __restrict__ ps, const float* __restrict__ temperature,
     long long* __restrict__ out, int out_stride, float* __restrict__ logq, float* __restrict__ lse2, int step,
     int num_steps, int nb) {
+  rs::sample_final(pkey, pidx, pz, pm, ps, temperature, out, out_stride, logq, lse2, nullptr, step, num_steps, nb);
+}
+
+// kern_markov_rs_sample_final_pdl, plus log max_x q(x) (natural log) per step.
+extern "C" __global__ void kern_markov_rs_sample_final_qmax_pdl(
+    const float* __restrict__ pkey, const int* __restrict__ pidx, const float* __restrict__ pz,
+    const float* __restrict__ pm, const float* __restrict__ ps, const float* __restrict__ temperature,
+    long long* __restrict__ out, int out_stride, float* __restrict__ logq, float* __restrict__ lse2,
+    float* __restrict__ lqmax, int step, int num_steps, int nb) {
+  rs::sample_final(pkey, pidx, pz, pm, ps, temperature, out, out_stride, logq, lse2, lqmax, step, num_steps, nb);
+}
+
+// grid [1], block 32. wide = every sequence's first `first` drafts have prod max q >= exp(log_threshold);
+// narrow_lengths = lengths - shrink, the lengths a round `shrink` rows narrower sees.
+extern "C" __global__ void kern_dspark_decide_pdl(
+    const float* __restrict__ lqmax, const int* __restrict__ lengths, int* __restrict__ narrow_lengths,
+    int* __restrict__ wide, int seqs, int num_steps, int first, float log_threshold, int shrink) {
   asm volatile("griddepcontrol.wait;\n" ::);
-  const long long o = static_cast<long long>(blockIdx.x) * nb + threadIdx.x;
-  rs::SState v = (threadIdx.x < nb) ? rs::SState{pkey[o], pidx[o], pz[o], pm[o], ps[o]} : rs::init();
-  v = rs::block_reduce<256>(v);
-  if (threadIdx.x == 0) {
-    const float l2 = v.m + __log2f(v.s);
-    const long long r = static_cast<long long>(blockIdx.x) * num_steps + step;
-    out[static_cast<long long>(blockIdx.x) * out_stride] = v.idx;
-    logq[r] = temperature[blockIdx.x] > 0.0f ? (v.z2 - l2) * rs::kLn2 : 0.0f;
-    lse2[r] = l2;
+  int all = 1;
+  for (int s = threadIdx.x; s < seqs; s += 32) {
+    float l = 0.0f;
+    for (int k = 0; k < first; ++k) l += lqmax[static_cast<long long>(s) * num_steps + k];
+    all &= l >= log_threshold;
+    narrow_lengths[s] = lengths[s] - shrink;
   }
+  all = __all_sync(0xffffffffu, all);
+  if (threadIdx.x == 0) *wide = all;
+  asm volatile("griddepcontrol.launch_dependents;\n" ::);
 }
 
 // grid [rows], block 256. rownorm[row] = {pivot, 1 / z} for min-p on the renormalised probs row

@@ -64,7 +64,7 @@ def _markov_add_bias_kernel(
     D3: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """In-place FP32 `Ctx[r, :] += Bias[:]` for `[seqs * 7, 768]`."""
+    """In-place FP32 `Ctx[r, :] += Bias[:]` for `[seqs * num_spec, 768]`."""
     r = tl.program_id(0).to(tl.int64)
     c = tl.arange(0, BLOCK)
     mask = c < D3
