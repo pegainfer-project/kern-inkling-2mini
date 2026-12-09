@@ -137,6 +137,7 @@ def build_manifest(
     shared_mem: int = 101376,
     tc_bulk_keys: int = attn_manifest.TC_BULK_KEYS,
     teacher_k: int = 0,
+    rs_verify: bool = True,
 ) -> dict[str, Any]:
     max_tokens = max(chunk, max_seqs * 8)
     target_sm = {"sms": sms}
@@ -254,6 +255,7 @@ def build_manifest(
         valid_buf="valid",
         dspark_k_scale=dspark_k_scale,
         dspark_v_scale=dspark_v_scale,
+        rs_verify=rs_verify,
     )
     loaded = dspark_manifest.register_ops(
         m,
@@ -790,6 +792,11 @@ def main() -> None:
         "--teacher", type=int, default=0, metavar="K",
         help="teacher bundle for draft distillation: prefill emits every row's taps and full-vocab top-K",
     )
+    ap.add_argument(
+        "--verify", choices=("rs", "match"), default="rs",
+        help="round acceptance: rejection sampling (drafter samples from q, accept min(1, p/q), residual redraw) "
+        "or exact match of greedy drafts against target samples",
+    )
     args = ap.parse_args()
 
     kernels_dir = args.kernels if args.kernels.is_absolute() else ROOT / args.kernels
@@ -810,6 +817,7 @@ def main() -> None:
         shared_mem=args.shared_mem,
         tc_bulk_keys=args.tc_bulk_keys,
         teacher_k=args.teacher,
+        rs_verify=args.verify == "rs",
     )
     write_bundle(manifest, kernels_dir, out_dir, args.checkpoint)
     if attn_manifest.TC_BULK:
