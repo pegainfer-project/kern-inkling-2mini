@@ -40,6 +40,7 @@ M2_MODULES = (
     "moe_combine",
     "moe_nvfp4_sm100",
     "moe_mxfp8_sm100",
+    "moe_tcgen05_sm103",
 )
 
 _b = lambda name, offset=0: {"buf": name, **({"offset": offset} if offset else {})}
@@ -389,6 +390,48 @@ def _build_gemm_pack(
     return {"size": abi["size"], "fields": static_fields + fields}
 
 
+def _build_tcgen05_pack(is_nvfp4: bool, k_val: int) -> dict[str, Any]:
+    k_bytes = (k_val // 2) if is_nvfp4 else k_val
+    n_val = 2 * INTER_SIZE  # 2304 for both w13 and w2
+    tmap = {
+        "param": 1,
+        "dtype": "u8",
+        "dims": [k_bytes, n_val, NUM_EXPERTS],
+        "strides": [k_bytes, n_val * k_bytes],
+        "box": [128, 128, 1],
+        "swizzle": 128,
+        "l2_promotion": 256,
+    }
+    if is_nvfp4:
+        fields = [
+            {"at": 0, "tensormap": tmap},
+            {"at": 128, "param": 0},
+            {"at": 136, "param": 2},
+            {"at": 144, "param": 3},
+            {"at": 152, "param": 4},
+            {"at": 160, "param": 5},
+            {"at": 168, "param": 6},
+            {"at": 176, "param": 7},
+            {"at": 184, "param": 8},
+            {"at": 192, "param": 9},
+            {"at": 196, "param": 10},
+            {"at": 200, "param": 11},
+        ]
+    else:
+        fields = [
+            {"at": 0, "tensormap": tmap},
+            {"at": 128, "param": 0},
+            {"at": 136, "param": 2},
+            {"at": 144, "param": 3},
+            {"at": 152, "param": 4},
+            {"at": 160, "param": 5},
+            {"at": 168, "param": 6},
+            {"at": 172, "param": 7},
+            {"at": 176, "param": 8},
+        ]
+    return {"size": 256, "fields": fields}
+
+
 def _register_gemm_op(
     ops: dict[str, Any],
     op_name: str,
@@ -398,6 +441,7 @@ def _register_gemm_op(
     max_tokens: int,
     sm_count: int,
     token_axis: str,
+    k_val: int | None = None,
 ) -> None:
     if op_name in ops:
         return
@@ -497,8 +541,57 @@ def _register_gemm_op(
             )
         ]
 
-    launches: list[dict[str, Any]] = [
-        {
+    use_tcgen05 = (k_val in (HIDDEN_SIZE, INTER_SIZE)) and not os.environ.get("MOE_FORCE_VARIANT")
+    lowm_cutoff = 32 if use_tcgen05 else 0
+
+    launches: list[dict[str, Any]] = []
+    if use_tcgen05:
+        tag = "w13" if k_val == HIDDEN_SIZE else "w2"
+        kind = "nvfp4" if is_nvfp4 else "mxfp8"
+        smem_table = {
+            ("nvfp4", "w13", 8): 101376,
+            ("nvfp4", "w2", 8): 88064,
+            ("nvfp4", "w13", 16): 110592,
+            ("nvfp4", "w2", 16): 93184,
+            ("mxfp8", "w13", 8): 95232,
+            ("mxfp8", "w2", 8): 81408,
+            ("mxfp8", "w13", 16): 96768,
+            ("mxfp8", "w2", 16): 90624,
+        }
+        tc_pack = _build_tcgen05_pack(is_nvfp4, k_val)
+        n8_launch: dict[str, Any] = {
+            "module": "moe_tcgen05_sm103",
+            "entry": f"moe_{kind}_tcgen05_{tag}_n8",
+            "params": ["bytes<256>"],
+            "grid": [sm_count * 2, 1, 1],
+            "block": [224, 1, 1],
+            "shared_mem": smem_table[(kind, tag, 8)],
+            "pdl": True,
+            "args": [{"pack": tc_pack}],
+        }
+        if max_tokens > 8:
+            n8_launch["when"] = {"var": token_axis, "max": 8}
+        launches.append(n8_launch)
+        if max_tokens >= 9:
+            w9_32: dict[str, Any] = {"var": token_axis, "min": 9}
+            if max_tokens > lowm_cutoff:
+                w9_32["max"] = lowm_cutoff
+            launches.append(
+                {
+                    "module": "moe_tcgen05_sm103",
+                    "entry": f"moe_{kind}_tcgen05_{tag}_n16",
+                    "params": ["bytes<256>"],
+                    "grid": [sm_count * 2, 1, 1],
+                    "block": [224, 1, 1],
+                    "shared_mem": smem_table[(kind, tag, 16)],
+                    "pdl": True,
+                    "when": w9_32,
+                    "args": [{"pack": tc_pack}],
+                }
+            )
+
+    if not use_tcgen05 or max_tokens > lowm_cutoff:
+        prep_launch: dict[str, Any] = {
             "module": mod_name,
             "entry": mod_meta["prepare_args_entry"],
             "params": prep_params,
@@ -507,7 +600,9 @@ def _register_gemm_op(
             "pdl": True,
             "args": prep_args,
         }
-    ]
+        if use_tcgen05:
+            prep_launch["when"] = {"var": token_axis, "min": lowm_cutoff + 1}
+        launches.append(prep_launch)
 
     def gemm_launch(vname: str, when: dict[str, Any] | None) -> dict[str, Any]:
         v = variants[vname]
@@ -527,8 +622,8 @@ def _register_gemm_op(
             entry_launch["when"] = when
         return entry_launch
 
-    # Rows per expert ~= tokens * 8 / 128: N tile 64 up to 1K tokens, 128 up to 2K, 256 above.
-    bands = [("n64", None, 1024), ("n128", 1025, 2048), ("n256", 2049, None)]
+    # Rows per expert ~= tokens * 8 / 128: custom tcgen05 <=32, CUTLASS n64 33..1024, n128 1025..2048, n256 >2048.
+    bands = [("n64", lowm_cutoff + 1 if use_tcgen05 else None, 1024), ("n128", 1025, 2048), ("n256", 2049, None)]
     if os.environ.get("MOE_FORCE_VARIANT"):
         bands = [(os.environ["MOE_FORCE_VARIANT"], None, None)]
     for vname, lo, hi in bands:
@@ -596,9 +691,12 @@ def register_ops(
             "i32",               # 14: E = 128
             "i32",               # 15: H = 2304
         ]
-        rf_scratch: dict[str, Any] = {}
-        tm_params = [
+        rf_scratch: dict[str, Any] = {
+            "logits_part": {"dtype": "f32", "shape": [9 * 16, NUM_EXPERTS]},
+        }
+        tm_splitk_params = [
             "in buffer<f32>",
+            "out buffer<f32>",
             "in buffer<f32>",
             "out buffer<i32>",
             "out buffer<f32>",
@@ -610,38 +708,59 @@ def register_ops(
             "out buffer<i32>",
             "i32",
         ]
-        tm_args = [p(3), p(2), p(4), p(5), p(6), p(7), p(8), p(9), p(10), p(11), p(12)]
-        rf_launches: list[dict[str, Any]] = [
-            {
-                "entry": "extern:cublas_bf16_tn_f32",
-                "params": ["in buffer<bf16>", "in buffer<bf16>", "out buffer<f32>", "i32", "i32", "i32"],
-                "args": [p(0), p(1), p(3), p(12), p(14), p(15)],
-            }
+        tm_splitk_args = [
+            {"scratch": "logits_part"}, p(3), p(2), p(4), p(5), p(6), p(7), p(8), p(9), p(10), p(11), p(12),
         ]
+        rf_launches: list[dict[str, Any]] = []
 
+        g8_launch: dict[str, Any] = {
+            "module": "moe_route",
+            "entry": "moe_router_gemm_m8",
+            "params": ["in buffer<bf16>", "in buffer<bf16>", "out buffer<f32>", "i32"],
+            "grid": [16, 9, 1],
+            "block": [128, 1, 1],
+            "pdl": True,
+            "args": [p(0), p(1), {"scratch": "logits_part"}, p(12)],
+        }
         t8_launch: dict[str, Any] = {
             "module": "moe_route",
-            "entry": "moe_router_topk_meta_t8",
-            "params": tm_params,
+            "entry": "moe_router_topk_meta_t8_splitk",
+            "params": tm_splitk_params,
             "grid": [1, 1, 1],
             "block": [256, 1, 1],
             "pdl": True,
-            "args": tm_args,
+            "args": tm_splitk_args,
         }
         if max_tokens > 8:
+            g8_launch["when"] = {"var": token_axis, "max": 8}
             t8_launch["when"] = {"var": token_axis, "max": 8}
-        rf_launches.append(t8_launch)
+        rf_launches.extend([g8_launch, t8_launch])
+
         if max_tokens >= 9:
-            rf_launches.append(
+            w9_16 = {"var": token_axis, "min": 9, **({"max": 16} if max_tokens > 16 else {})}
+            rf_launches.extend([
+                {
+                    **g8_launch,
+                    "entry": "moe_router_gemm_m16",
+                    "when": w9_16,
+                },
                 {
                     **t8_launch,
-                    "entry": "moe_router_topk_meta_t16",
+                    "entry": "moe_router_topk_meta_t16_splitk",
                     "block": [512, 1, 1],
-                    "when": {"var": token_axis, "min": 9, **({"max": 16} if max_tokens > 16 else {})},
-                }
-            )
+                    "when": w9_16,
+                },
+            ])
 
         if max_tokens >= 17:
+            rf_launches.append(
+                {
+                    "entry": "extern:cublas_bf16_tn_f32",
+                    "params": ["in buffer<bf16>", "in buffer<bf16>", "out buffer<f32>", "i32", "i32", "i32"],
+                    "args": [p(0), p(1), p(3), p(12), p(14), p(15)],
+                    "when": {"var": token_axis, "min": 17},
+                }
+            )
             meta_params_rf = [
                 "in buffer<i32>",
                 "in buffer<f32>",
@@ -982,14 +1101,20 @@ def register_ops(
             32,
         )
 
-    # 6. SM100 CUTLASS Grouped GEMMs (NVFP4 + MXFP8)
+    # 6. SM103 custom tcgen05 (T<=32) + SM100 CUTLASS Grouped GEMMs (NVFP4 + MXFP8)
     if include_nvfp4:
         _register_gemm_op(
-            ops, "moe_nvfp4_gemm", "moe_nvfp4_sm100", mods["moe_nvfp4_sm100"], True, max_tokens, sm_count, token_axis
+            ops, "moe_nvfp4_w13", "moe_nvfp4_sm100", mods["moe_nvfp4_sm100"], True, max_tokens, sm_count, token_axis, HIDDEN_SIZE
+        )
+        _register_gemm_op(
+            ops, "moe_nvfp4_w2", "moe_nvfp4_sm100", mods["moe_nvfp4_sm100"], True, max_tokens, sm_count, token_axis, INTER_SIZE
         )
     if include_mxfp8:
         _register_gemm_op(
-            ops, "moe_mxfp8_gemm", "moe_mxfp8_sm100", mods["moe_mxfp8_sm100"], False, max_tokens, sm_count, token_axis
+            ops, "moe_mxfp8_w13", "moe_mxfp8_sm100", mods["moe_mxfp8_sm100"], False, max_tokens, sm_count, token_axis, HIDDEN_SIZE
+        )
+        _register_gemm_op(
+            ops, "moe_mxfp8_w2", "moe_mxfp8_sm100", mods["moe_mxfp8_sm100"], False, max_tokens, sm_count, token_axis, INTER_SIZE
         )
 
     # 7. Combine kernels (cached L2 loads for T <= 64, 4-wide streaming prefetch for T >= 65)
@@ -1102,6 +1227,7 @@ def emit_moe_layer_calls(
     input_buf: str = "x_mlp",
     output_buf: str = "moe_out",
     tokens_var: str = "tokens",
+    skip_combine: bool = False,
 ) -> list[dict[str, Any]]:
     """Emit ordered MoE calls for logical `visit_idx` reading physical layer `phys_idx` weights."""
     _ = mode
@@ -1154,7 +1280,7 @@ def emit_moe_layer_calls(
                 },
                 {
                     "label": f"{pfx}.w13_nvfp4",
-                    "op": "moe_nvfp4_gemm",
+                    "op": "moe_nvfp4_w13",
                     "args": [
                         _b("moe.xq_nvfp4"),
                         _b(w["w13_weight"]),
@@ -1185,7 +1311,7 @@ def emit_moe_layer_calls(
                 },
                 {
                     "label": f"{pfx}.w2_nvfp4",
-                    "op": "moe_nvfp4_gemm",
+                    "op": "moe_nvfp4_w2",
                     "args": [
                         _b("moe.act_nvfp4"),
                         _b(w["w2_weight"]),
@@ -1201,6 +1327,10 @@ def emit_moe_layer_calls(
                         _i32(NUM_EXPERTS),
                     ],
                 },
+            ]
+        )
+        if not skip_combine:
+            calls.append(
                 {
                     "label": f"{pfx}.combine_nvfp4",
                     "op": "moe_combine_bf16",
@@ -1210,9 +1340,8 @@ def emit_moe_layer_calls(
                         _b(output_buf),
                         t_var,
                     ],
-                },
-            ]
-        )
+                }
+            )
     else:
         calls.extend(
             [
@@ -1231,7 +1360,7 @@ def emit_moe_layer_calls(
                 },
                 {
                     "label": f"{pfx}.w13_mxfp8",
-                    "op": "moe_mxfp8_gemm",
+                    "op": "moe_mxfp8_w13",
                     "args": [
                         _b("moe.xq_mxfp8"),
                         _b(w["w13_weight"]),
@@ -1258,7 +1387,7 @@ def emit_moe_layer_calls(
                 },
                 {
                     "label": f"{pfx}.w2_mxfp8",
-                    "op": "moe_mxfp8_gemm",
+                    "op": "moe_mxfp8_w2",
                     "args": [
                         _b("moe.act_mxfp8"),
                         _b(w["w2_weight"]),
@@ -1271,6 +1400,10 @@ def emit_moe_layer_calls(
                         _i32(NUM_EXPERTS),
                     ],
                 },
+            ]
+        )
+        if not skip_combine:
+            calls.append(
                 {
                     "label": f"{pfx}.combine_bf16",
                     "op": "moe_combine_bf16",
@@ -1280,9 +1413,8 @@ def emit_moe_layer_calls(
                         _b(output_buf),
                         t_var,
                     ],
-                },
-            ]
-        )
+                }
+            )
     return calls
 
 

@@ -456,12 +456,18 @@ __device__ __forceinline__ void dspark_attn_split_sm120_impl(
   }
 
   const int n_tiles_total = n_hi - n_lo;
+  const bool dedicated_live = IS_RING && (num_splits == 17);
+  const int kv_splits = dedicated_live ? (num_splits - 1) : num_splits;
   const bool do_live = (split == num_splits - 1);
 
-  const int base_tiles = n_tiles_total / num_splits;
-  const int rem_tiles = n_tiles_total % num_splits;
-  const int tile_start = n_lo + split * base_tiles + (split < rem_tiles ? split : rem_tiles);
-  const int tile_count = base_tiles + (split < rem_tiles ? 1 : 0);
+  int tile_start = n_lo;
+  int tile_count = 0;
+  if (split < kv_splits) {
+    const int base_tiles = n_tiles_total / kv_splits;
+    const int rem_tiles = n_tiles_total % kv_splits;
+    tile_start = n_lo + split * base_tiles + (split < rem_tiles ? split : rem_tiles);
+    tile_count = base_tiles + (split < rem_tiles ? 1 : 0);
+  }
 
   if (tile_count == 0 && !do_live) {
     store_empty_and_return();
@@ -882,7 +888,7 @@ __device__ __forceinline__ void dspark_attn_split_sm120_impl(
   }
 }
 
-// Fast 1-warp float4 PDL split-KV combine for DSpark layer 1 (NUM_SPLITS <= 32).
+// Fast 1-warp float4 PDL split-KV combine for DSpark layer 1 (NUM_SPLITS <= 64).
 // Grid: [num_tokens, 24 (heads), 1], Block: [32, 1, 1]
 template <int NUM_SPLITS>
 __device__ __forceinline__ void dspark_attn_paged_combine_impl(
@@ -897,6 +903,7 @@ __device__ __forceinline__ void dspark_attn_paged_combine_impl(
   if (row >= num_tokens) return;
 
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 
   const int64_t base_row_head = row * kDsHeads + head;
   const int64_t split_stride = static_cast<int64_t>(num_tokens) * kDsHeads;
@@ -904,8 +911,14 @@ __device__ __forceinline__ void dspark_attn_paged_combine_impl(
   const float lse_s = (lane < NUM_SPLITS)
       ? LsePart[static_cast<int64_t>(lane) * split_stride + base_row_head]
       : kDsNegInf;
-
+  float lse_s1 = kDsNegInf;
   float lse_max = lse_s;
+  if constexpr (NUM_SPLITS > 32) {
+    lse_s1 = ((lane + 32) < NUM_SPLITS)
+        ? LsePart[static_cast<int64_t>(lane + 32) * split_stride + base_row_head]
+        : kDsNegInf;
+    lse_max = fmaxf(lse_s, lse_s1);
+  }
 #pragma unroll
   for (int off = 16; off >= 1; off >>= 1) {
     lse_max = fmaxf(lse_max, __shfl_xor_sync(0xffffffffu, lse_max, off));
@@ -918,7 +931,12 @@ __device__ __forceinline__ void dspark_attn_paged_combine_impl(
   }
 
   const float w_lane = (lane < NUM_SPLITS) ? ds_ex2_approx(lse_s - lse_max) : 0.0f;
+  float w_lane1 = 0.0f;
   float w_sum = w_lane;
+  if constexpr (NUM_SPLITS > 32) {
+    w_lane1 = ((lane + 32) < NUM_SPLITS) ? ds_ex2_approx(lse_s1 - lse_max) : 0.0f;
+    w_sum = w_lane + w_lane1;
+  }
 #pragma unroll
   for (int off = 16; off >= 1; off >>= 1) {
     w_sum += __shfl_xor_sync(0xffffffffu, w_sum, off);
@@ -928,7 +946,8 @@ __device__ __forceinline__ void dspark_attn_paged_combine_impl(
     return;
   }
 
-  const float w_norm_lane = w_lane * (1.0f / w_sum);
+  const float inv_w_sum = 1.0f / w_sum;
+  const float w_norm_lane = w_lane * inv_w_sum;
   uint32_t active_mask = __ballot_sync(0xffffffffu, w_lane > 0.0f);
 
   float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
@@ -942,6 +961,21 @@ __device__ __forceinline__ void dspark_attn_paged_combine_impl(
     o1 = __fmaf_rn(ws, v.y, o1);
     o2 = __fmaf_rn(ws, v.z, o2);
     o3 = __fmaf_rn(ws, v.w, o3);
+  }
+  if constexpr (NUM_SPLITS > 32) {
+    const float w_norm_lane1 = w_lane1 * inv_w_sum;
+    uint32_t active_mask1 = __ballot_sync(0xffffffffu, w_lane1 > 0.0f);
+    while (active_mask1 != 0u) {
+      const int s = __ffs(active_mask1) - 1;
+      active_mask1 &= (active_mask1 - 1u);
+      const float ws = __shfl_sync(0xffffffffu, w_norm_lane1, s);
+      const int64_t part = static_cast<int64_t>(s + 32) * split_stride + base_row_head;
+      const float4 v = *reinterpret_cast<const float4*>(OPart + part * kDsHeadDim + d4);
+      o0 = __fmaf_rn(ws, v.x, o0);
+      o1 = __fmaf_rn(ws, v.y, o1);
+      o2 = __fmaf_rn(ws, v.z, o2);
+      o3 = __fmaf_rn(ws, v.w, o3);
+    }
   }
 
   uint2 out_raw;
@@ -962,12 +996,17 @@ __device__ __forceinline__ void dspark_attn_paged_combine_impl(
 
 DEFINE_DS_COMBINE(4)
 DEFINE_DS_COMBINE(5)
+DEFINE_DS_COMBINE(7)
 DEFINE_DS_COMBINE(8)
 DEFINE_DS_COMBINE(10)
+DEFINE_DS_COMBINE(14)
 DEFINE_DS_COMBINE(16)
+DEFINE_DS_COMBINE(17)
 DEFINE_DS_COMBINE(20)
 DEFINE_DS_COMBINE(27)
+DEFINE_DS_COMBINE(28)
 DEFINE_DS_COMBINE(32)
+DEFINE_DS_COMBINE(57)
 #undef DEFINE_DS_COMBINE
 
 // Grid: [num_splits, 8 (kv_heads), seqs], Block: [128, 1, 1]

@@ -545,9 +545,8 @@ extern "C" __global__ void kern_markov_argmax_final_pdl(
     int nb) {
   asm volatile("griddepcontrol.wait;\n" ::);
   Pair best = {-__builtin_inff(), INT_MAX};
-  if (threadIdx.x < nb) {
-    best = {pmax[blockIdx.x * nb + threadIdx.x],
-            pidx[blockIdx.x * nb + threadIdx.x]};
+  for (int i = threadIdx.x; i < nb; i += 256) {
+    best = pick(best, {pmax[blockIdx.x * nb + i], pidx[blockIdx.x * nb + i]});
   }
   best = block_reduce<256>(best);
   if (threadIdx.x == 0) out[(long long)blockIdx.x * out_stride] = best.i;

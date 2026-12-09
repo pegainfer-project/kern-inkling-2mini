@@ -36,6 +36,7 @@
   const float sink_val = __bfloat162float(Sink[row * stride_sink + head]);
 
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 
   bf16* dst = Y + row * (kHeads * kHeadDim) + head * kHeadDim + d4;
   if (ns <= 0) {

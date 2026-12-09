@@ -131,7 +131,7 @@ class TestBlockManifest(unittest.TestCase):
             calls = m["programs"]["round"]["calls"]
             self.assertEqual(sum(c["op"] == "dspark_markov_fold_fp8_rs_sample" for c in calls), ns)
             self.assertEqual([c["op"] for c in calls if c["op"].startswith("rs_")], ["rs_rownorm", "rs_accept", "rs_resid"])
-            for op in ("sconv_static_1024_verify", "sconv_spec_commit_all"):
+            for op in ("sconv_static_1024_pair_verify", "sconv_dynamic_pair_verify", "moe_combine_sconv_mlp_verify", "sconv_spec_commit_all"):
                 self.assertEqual(m["ops"][op]["impl"]["launches"][0]["module"], f"sconv{suf}")
             for op in ("attn_prologue_swa_verify", "spec_swa_commit"):
                 self.assertEqual(m["ops"][op]["impl"]["launches"][0]["module"], f"attn_prologue{suf}")
@@ -155,7 +155,7 @@ class TestBlockManifest(unittest.TestCase):
                     if l["when"].get("min", 1) <= seqs <= l["when"].get("max", 1 << 30)
                 ]
                 self.assertEqual(len(hits), 1, (block, seqs))
-                tile = hits[0]["entry"].split("_")[-2]
+                tile = re.search(r"_(m\d+x?)_", hits[0]["entry"])[1]
                 cap = caps[tile]
                 self.assertTrue(cap is None or seqs * ns <= cap, (block, seqs, tile))
                 if cap is not None and cap > 8 and tile != "m16x":

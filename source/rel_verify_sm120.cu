@@ -878,6 +878,7 @@ __device__ __forceinline__ void attn_verify_combine_impl(
   const float sink_val = __bfloat162float(Sink[row * stride_sink + head]);
 
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 
   const int64_t base_row_head = row * kHeads + head;
   const int64_t split_stride = static_cast<int64_t>(num_tokens) * kHeads;

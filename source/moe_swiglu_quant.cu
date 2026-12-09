@@ -431,19 +431,63 @@ __device__ __forceinline__ void moe_quant_nvfp4_v2_impl(
   __shared__ int s_dst[2][kTopK];
   __shared__ int64_t s_scale_row_off[2][kTopK];
 
-#if (__CUDA_ARCH__ >= 900)
-  asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
-  int n_tail = 0;
-  if constexpr (kZeroTails) {
-    n_tail = load_offsets_and_tails(m_indptr, s_offsets, s_tail_exp);
-  } else {
-    load_offsets(m_indptr, s_offsets);
-  }
   int const block = threadIdx.x >> 2;
   int const part = threadIdx.x & 3;
   int const scale_col_off = (block >> 2) * 512 + (block & 3);
   int const val_col_off = block * 8 + part * 2;
+
+  if constexpr (!kZeroTails) {
+    // Low-M path (gridDim.x == T <= 32): quantize x[t] BEFORE PDL wait to overlap with moe_route.
+    int const t = blockIdx.x;
+    float amax = 0.0f;
+    uint32_t packed = 0;
+    uint8_t scale = 0;
+    if (t < T) {
+      float v[kE];
+      const __nv_bfloat16* src = x + int64_t(t) * kHidden + block * 16 + part * kE;
+      uint2 raw = *reinterpret_cast<const uint2*>(src);
+      const __nv_bfloat16* h = reinterpret_cast<const __nv_bfloat16*>(&raw);
+#pragma unroll
+      for (int i = 0; i < kE; ++i) v[i] = __bfloat162float(h[i]);
+      float block_max = part_max<kE>(v);
+      amax = block_max_reduce_with_enc<kThreads>(block_max, red[0], s_enc[0]);
+      quantize_part_fast<kE>(
+          v, s_enc[0][1], s_enc[0][2], s_enc[0][3], block_max, packed, scale);
+    }
+#if (__CUDA_ARCH__ >= 900)
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+    if (t >= T) return;
+    load_offsets(m_indptr, s_offsets);
+    if (threadIdx.x < kTopK) {
+      int dst = src2dst[int64_t(t) * kTopK + threadIdx.x];
+      int e = ids[int64_t(t) * kTopK + threadIdx.x];
+      int local_r = dst - s_offsets[e];
+      s_dst[0][threadIdx.x] = dst;
+      s_scale_row_off[0][threadIdx.x] =
+          scale_base(s_offsets, e, kScaleK) +
+          int64_t(local_r >> 7) * (kScaleK / 4) * 512 +
+          (local_r & 31) * 16 + ((local_r >> 5) & 3) * 4;
+      x_amax[dst] = amax;
+    }
+    __syncthreads();
+    uint16_t packed16 = uint16_t(packed);
+#pragma unroll
+    for (int k = 0; k < kTopK; ++k) {
+      int dst = s_dst[0][k];
+      *reinterpret_cast<uint16_t*>(values + int64_t(dst) * (kHidden / 2) + val_col_off) = packed16;
+      if (part == 0) {
+        x_scales[s_scale_row_off[0][k] + scale_col_off] = scale;
+      }
+    }
+    return;
+  }
+
+#if (__CUDA_ARCH__ >= 900)
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+  int n_tail = load_offsets_and_tails(m_indptr, s_offsets, s_tail_exp);
   int parity = 0;
 
   for (int t = blockIdx.x; t < T; t += gridDim.x, parity ^= 1) {
@@ -487,11 +531,11 @@ __device__ __forceinline__ void moe_quant_nvfp4_v2_impl(
   }
   if constexpr (kZeroTails) {
     zero_tails_fast(s_offsets, s_tail_exp, n_tail, x_scales, kScaleK);
-  }
 #if (__CUDA_ARCH__ >= 900)
-  __syncthreads();
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    __syncthreads();
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
+  }
 }
 
 // Grid: (min(n, 2048), 1, 1), Block: (576, 1, 1)
@@ -614,6 +658,9 @@ __device__ __forceinline__ void moe_swiglu_quant_nvfp4_bf16_impl(
 
 #if (__CUDA_ARCH__ >= 900)
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  if constexpr (!kZeroTails) {
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  }
 #endif
   int n_tail = 0;
   if constexpr (kZeroTails) {
@@ -680,11 +727,11 @@ __device__ __forceinline__ void moe_swiglu_quant_nvfp4_bf16_impl(
   }
   if constexpr (kZeroTails) {
     zero_tails_fast(s_offsets, s_tail_exp, n_tail, x_scales, kScaleK);
-  }
 #if (__CUDA_ARCH__ >= 900)
-  __syncthreads();
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    __syncthreads();
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
+  }
 }
 
 // Grid: (min(n, 2048), 1, 1), Block: (288, 1, 1)
@@ -784,19 +831,63 @@ __device__ __forceinline__ void moe_quant_mxfp8_v2_impl(
   __shared__ uint8_t s_tail_exp[kNumExperts];
   __shared__ int s_dst[kTopK];
   __shared__ int64_t s_scale_row_off[kTopK];
-#if (__CUDA_ARCH__ >= 900)
-  asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
-  int n_tail = 0;
-  if constexpr (kZeroTails) {
-    n_tail = load_offsets_and_tails(m_indptr, s_offsets, s_tail_exp);
-  } else {
-    load_offsets(m_indptr, s_offsets);
-  }
   int const block = threadIdx.x;
   bool const active = (block < kHalfBlocks);
   int const scale_col = block >> 1;
   int const scale_col_off = (scale_col >> 2) * 512 + (scale_col & 3);
+
+  if constexpr (!kZeroTails) {
+    int const t = blockIdx.x;
+    uint4 packed = make_uint4(0u, 0u, 0u, 0u);
+    uint8_t exponent = 0;
+    if (t < T) {
+      float v[16];
+      if (active) {
+        const uint4* src = reinterpret_cast<const uint4*>(x + int64_t(t) * kHidden + block * 16);
+        uint4 raw[2] = {src[0], src[1]};
+        const __nv_bfloat16* h = reinterpret_cast<const __nv_bfloat16*>(raw);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) v[i] = __bfloat162float(h[i]);
+      } else {
+#pragma unroll
+        for (int i = 0; i < 16; ++i) v[i] = 0.0f;
+      }
+      mxfp8_half_block(v, packed, exponent);
+    }
+#if (__CUDA_ARCH__ >= 900)
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+    if (t >= T) return;
+    load_offsets(m_indptr, s_offsets);
+    if (threadIdx.x < kTopK) {
+      int dst = src2dst[int64_t(t) * kTopK + threadIdx.x];
+      int e = ids[int64_t(t) * kTopK + threadIdx.x];
+      int local_r = dst - s_offsets[e];
+      s_dst[threadIdx.x] = dst;
+      s_scale_row_off[threadIdx.x] =
+          scale_base(s_offsets, e, kScaleK) +
+          int64_t(local_r >> 7) * (kScaleK / 4) * 512 +
+          (local_r & 31) * 16 + ((local_r >> 5) & 3) * 4;
+    }
+    __syncthreads();
+    if (active) {
+#pragma unroll
+      for (int k = 0; k < kTopK; ++k) {
+        int dst = s_dst[k];
+        *reinterpret_cast<uint4*>(values + int64_t(dst) * kHidden + block * 16) = packed;
+        if ((block & 1) == 0) {
+          x_scales[s_scale_row_off[k] + scale_col_off] = exponent;
+        }
+      }
+    }
+    return;
+  }
+
+#if (__CUDA_ARCH__ >= 900)
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+  int n_tail = load_offsets_and_tails(m_indptr, s_offsets, s_tail_exp);
 
   for (int t = blockIdx.x; t < T; t += gridDim.x) {
     if (threadIdx.x < kTopK) {
@@ -839,11 +930,11 @@ __device__ __forceinline__ void moe_quant_mxfp8_v2_impl(
   }
   if constexpr (kZeroTails) {
     zero_tails_fast(s_offsets, s_tail_exp, n_tail, x_scales, kScaleK);
-  }
 #if (__CUDA_ARCH__ >= 900)
-  __syncthreads();
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    __syncthreads();
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
+  }
 }
 
 // Grid: (min(n, 2048), 1, 1), Block: (160, 1, 1)
@@ -887,6 +978,9 @@ __device__ __forceinline__ void moe_swiglu_quant_mxfp8_impl(
   __shared__ uint8_t s_tail_exp[kNumExperts];
 #if (__CUDA_ARCH__ >= 900)
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  if constexpr (!kZeroTails) {
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  }
 #endif
   int n_tail = 0;
   if constexpr (kZeroTails) {
@@ -928,11 +1022,11 @@ __device__ __forceinline__ void moe_swiglu_quant_mxfp8_impl(
   }
   if constexpr (kZeroTails) {
     zero_tails_fast(s_offsets, s_tail_exp, n_tail, x_scales, kScaleK);
-  }
 #if (__CUDA_ARCH__ >= 900)
-  __syncthreads();
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    __syncthreads();
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
+  }
 }
 
 // Grid: (min(n, 2048), 1, 1), Block: (96, 1, 1)

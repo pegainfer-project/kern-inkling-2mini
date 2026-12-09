@@ -4,6 +4,7 @@
 //   - moe_route_metadata_small: single-CTA counting sort for T <= 1024 (SMEM <= 66.5 KiB)
 //   - moe_route_count / moe_route_scan / moe_route_scatter: multi-CTA counting sort for arbitrary T
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
@@ -13,6 +14,117 @@ namespace {
 constexpr int kNumExperts = 128;
 constexpr int kTopK = 8;
 constexpr float kRouteScale = 8.0f;
+constexpr int kRouterH = 2304;
+constexpr int kRouterSplitK = 9;  // 2304 = 9 * 256 (1 single v8 load/thread, 144 CTAs)
+
+struct alignas(32) u32x8_r {
+  uint32_t v[8];
+};
+
+__device__ __forceinline__ u32x8_r ld_rw_v8(const void* ptr) {
+  u32x8_r r;
+  asm volatile(
+      "ld.global.nc.L1::no_allocate.L2::256B.v8.b32 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+      : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]),
+        "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7])
+      : "l"(ptr));
+  return r;
+}
+
+__device__ __forceinline__ u32x8_r ld_rx_v8(const void* ptr) {
+  u32x8_r r;
+  asm volatile(
+      "ld.global.L1::evict_last.L2::evict_last.v8.b32 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+      : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]),
+        "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7])
+      : "l"(ptr));
+  return r;
+}
+
+__device__ __forceinline__ void mma_r_m16n8k16(
+    float (&d)[4],
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+template <bool M_LE_8>
+__device__ __forceinline__ void run_router_gemm_splitk(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    float* __restrict__ logits_part,
+    int T) {
+  if (T <= 0) {
+#if (__CUDA_ARCH__ >= 900)
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+    return;
+  }
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  const int n_base = blockIdx.x * 8;
+  const int ks = blockIdx.y;
+  const int n_row = n_base + g;
+  const int k_base = ks * 256 + warp * 64 + t * 16;
+
+  // Prefetch 100% of gate_weight BEFORE pdl_wait (zero K-loop!).
+  u32x8_r wv = ld_rw_v8(w + static_cast<int64_t>(n_row) * kRouterH + k_base);
+
+#if (__CUDA_ARCH__ >= 900)
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+  const bool x0_ok = (g < T);
+  const bool x1_ok = (!M_LE_8) && (g + 8 < T);
+  u32x8_r x0 = x0_ok ? ld_rx_v8(x + static_cast<int64_t>(g) * kRouterH + k_base) : u32x8_r{};
+  u32x8_r x1 = x1_ok ? ld_rx_v8(x + static_cast<int64_t>(g + 8) * kRouterH + k_base) : u32x8_r{};
+
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  mma_r_m16n8k16(acc, x0.v[0], x1.v[0], x0.v[1], x1.v[1], wv.v[0], wv.v[1]);
+  mma_r_m16n8k16(acc, x0.v[2], x1.v[2], x0.v[3], x1.v[3], wv.v[2], wv.v[3]);
+  mma_r_m16n8k16(acc, x0.v[4], x1.v[4], x0.v[5], x1.v[5], wv.v[4], wv.v[5]);
+  mma_r_m16n8k16(acc, x0.v[6], x1.v[6], x0.v[7], x1.v[7], wv.v[6], wv.v[7]);
+
+  __shared__ float4 s_red[3][32];
+  if (warp > 0) {
+    s_red[warp - 1][lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+  }
+  __syncthreads();
+
+#if (__CUDA_ARCH__ >= 900)
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+
+  if (warp == 0) {
+#pragma unroll
+    for (int ww = 0; ww < 3; ++ww) {
+      float4 v = s_red[ww][lane];
+      acc[0] += v.x;
+      acc[1] += v.y;
+      acc[2] += v.z;
+      acc[3] += v.w;
+    }
+    const int col0 = n_base + 2 * t;
+    float* dst = logits_part + static_cast<int64_t>(ks) * (T * kNumExperts);
+    if (x0_ok) {
+      *reinterpret_cast<float2*>(dst + g * kNumExperts + col0) = make_float2(acc[0], acc[1]);
+    }
+    if (x1_ok) {
+      *reinterpret_cast<float2*>(dst + (g + 8) * kNumExperts + col0) = make_float2(acc[2], acc[3]);
+    }
+  }
+}
 
 __device__ __forceinline__ uint32_t ord_f32(float f) {
   uint32_t b = __float_as_uint(f);
@@ -388,9 +500,10 @@ extern "C" __global__ void __launch_bounds__(256) moe_route_scatter(
 
 // Bit-exact fused Router TopK + Single-CTA Counting Sort for T <= 32 (reads cuBLAS logits directly).
 // Eliminates global write/read roundtrip of ids & weights and merges two launches into one.
-template <int kBlockThreads, int kMaxTokens>
+template <int kBlockThreads, int kMaxTokens, int kSplitK = 1>
 __device__ __forceinline__ void moe_router_topk_meta_impl(
-    const float* __restrict__ logits,
+    const float* __restrict__ logits_in,
+    float* __restrict__ logits_out,
     const float* __restrict__ bias,
     int* __restrict__ ids,
     float* __restrict__ weights,
@@ -425,11 +538,30 @@ __device__ __forceinline__ void moe_router_topk_meta_impl(
 
 #if (__CUDA_ARCH__ >= 900)
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
   if (warp < T) {
     int const t = warp;
-    const float4 lv = *reinterpret_cast<const float4*>(logits + int64_t(t) * kNumExperts + lane * 4);
+    float4 lv;
+    if constexpr (kSplitK == 1) {
+      lv = *reinterpret_cast<const float4*>(logits_in + int64_t(t) * kNumExperts + lane * 4);
+    } else {
+      lv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      const int stride = T * kNumExperts;
+#pragma unroll
+      for (int ks = 0; ks < kSplitK; ++ks) {
+        float4 pv = *reinterpret_cast<const float4*>(
+            logits_in + int64_t(ks) * stride + int64_t(t) * kNumExperts + lane * 4);
+        lv.x += pv.x;
+        lv.y += pv.y;
+        lv.z += pv.z;
+        lv.w += pv.w;
+      }
+      if (logits_out != nullptr) {
+        *reinterpret_cast<float4*>(logits_out + int64_t(t) * kNumExperts + lane * 4) = lv;
+      }
+    }
     const float l4[4] = {lv.x, lv.y, lv.z, lv.w};
 
     uint64_t keys[4];
@@ -559,10 +691,23 @@ __device__ __forceinline__ void moe_router_topk_meta_impl(
     gammas[dst] = w;
     src2dst[p] = dst;
   }
-#if (__CUDA_ARCH__ >= 900)
-  __syncthreads();
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
+}
+
+// Grid: (16, 9, 1) = 144 CTAs, Block: (128, 1, 1) — T <= 8 / 9..16 PDL BF16->FP32 router GEMM
+extern "C" __global__ void __launch_bounds__(128, 4) moe_router_gemm_m8(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    float* __restrict__ logits_part,
+    int T) {
+  run_router_gemm_splitk<true>(x, w, logits_part, T);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) moe_router_gemm_m16(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    float* __restrict__ logits_part,
+    int T) {
+  run_router_gemm_splitk<false>(x, w, logits_part, T);
 }
 
 // Grid: (1, 1, 1), Block: (256, 1, 1) — T <= 8 (n <= 64, 8 warps = 1 warp/token)
@@ -578,8 +723,8 @@ extern "C" __global__ void __launch_bounds__(256) moe_router_topk_meta_t8(
     int* __restrict__ counts,
     int* __restrict__ m_indptr,
     int T) {
-  moe_router_topk_meta_impl<256, 8>(
-      logits, bias, ids, weights, sorted_ids, src2dst, dst2src, gammas, counts, m_indptr, T);
+  moe_router_topk_meta_impl<256, 8, 1>(
+      logits, nullptr, bias, ids, weights, sorted_ids, src2dst, dst2src, gammas, counts, m_indptr, T);
 }
 
 // Grid: (1, 1, 1), Block: (512, 1, 1) — 9 <= T <= 16 (n <= 128, 16 warps = 1 warp/token)
@@ -595,8 +740,42 @@ extern "C" __global__ void __launch_bounds__(512) moe_router_topk_meta_t16(
     int* __restrict__ counts,
     int* __restrict__ m_indptr,
     int T) {
-  moe_router_topk_meta_impl<512, 16>(
-      logits, bias, ids, weights, sorted_ids, src2dst, dst2src, gammas, counts, m_indptr, T);
+  moe_router_topk_meta_impl<512, 16, 1>(
+      logits, nullptr, bias, ids, weights, sorted_ids, src2dst, dst2src, gammas, counts, m_indptr, T);
+}
+
+extern "C" __global__ void __launch_bounds__(256) moe_router_topk_meta_t8_splitk(
+    const float* __restrict__ logits_part,
+    float* __restrict__ logits_out,
+    const float* __restrict__ bias,
+    int* __restrict__ ids,
+    float* __restrict__ weights,
+    int* __restrict__ sorted_ids,
+    int* __restrict__ src2dst,
+    int* __restrict__ dst2src,
+    float* __restrict__ gammas,
+    int* __restrict__ counts,
+    int* __restrict__ m_indptr,
+    int T) {
+  moe_router_topk_meta_impl<256, 8, kRouterSplitK>(
+      logits_part, logits_out, bias, ids, weights, sorted_ids, src2dst, dst2src, gammas, counts, m_indptr, T);
+}
+
+extern "C" __global__ void __launch_bounds__(512) moe_router_topk_meta_t16_splitk(
+    const float* __restrict__ logits_part,
+    float* __restrict__ logits_out,
+    const float* __restrict__ bias,
+    int* __restrict__ ids,
+    float* __restrict__ weights,
+    int* __restrict__ sorted_ids,
+    int* __restrict__ src2dst,
+    int* __restrict__ dst2src,
+    float* __restrict__ gammas,
+    int* __restrict__ counts,
+    int* __restrict__ m_indptr,
+    int T) {
+  moe_router_topk_meta_impl<512, 16, kRouterSplitK>(
+      logits_part, logits_out, bias, ids, weights, sorted_ids, src2dst, dst2src, gammas, counts, m_indptr, T);
 }
 
 // 1-warp-per-CTA Router TopK for 17 <= T <= 128 (distributes SFU work across T SMs in parallel).
@@ -713,6 +892,7 @@ extern "C" __global__ void __launch_bounds__(256) moe_route_metadata_t32(
   }
 #if (__CUDA_ARCH__ >= 900)
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
   int p = threadIdx.x;
   int e = (p < n) ? ids[p] : kNumExperts;
@@ -778,10 +958,6 @@ extern "C" __global__ void __launch_bounds__(256) moe_route_metadata_t32(
     gammas[dst] = w;
     src2dst[p] = dst;
   }
-#if (__CUDA_ARCH__ >= 900)
-  __syncthreads();
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 // Fast single-CTA counting sort for n = T * 8 <= 512 (33 <= T <= 64):

@@ -202,8 +202,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void kern_ctrl_merge_rmsnorm_f32
   const int t = blockIdx.x;
   if (t >= T) return;
 
-  asm volatile("griddepcontrol.wait;" ::: "memory");
-
   const float* in_row = in_f32 + static_cast<long long>(t) * D;
   const float* msg_row = msg_f32 + static_cast<long long>(t) * D;
   const float* fg_row = fg_f32 + static_cast<long long>(t) * (2 * D);
@@ -214,7 +212,17 @@ extern "C" __global__ __launch_bounds__(256, 4) void kern_ctrl_merge_rmsnorm_f32
   const int warp = tid >> 5;
 
   if (D == kD && blockDim.x == 256) {
-    // Single-pass register-cached: computes tanh & strict no-FMA merge ONCE, 0 spills, 1.89x less DRAM.
+    // Preload in_row, msg_row (from s1) and static norm_w BEFORE PDL wait (overlaps s3)!
+    float in_v[9], msg_v[9], nw_v[9];
+#pragma unroll
+    for (int i = 0; i < 9; ++i) {
+      int d = tid + i * 256;
+      in_v[i] = in_row[d];
+      msg_v[i] = msg_row[d];
+      nw_v[i] = __bfloat162float(__ldg(&norm_w[d]));
+    }
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+
     float merged[9];
     float sq = 0.0f;
 #pragma unroll
@@ -222,7 +230,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void kern_ctrl_merge_rmsnorm_f32
       int d = tid + i * 256;
       float wf = tanhf(__ldcs(&fg_row[d]));
       float wg = tanhf(__ldcs(&fg_row[kD + d]));
-      float m = __fadd_rn(__fmul_rn(__fsub_rn(1.0f, wf), in_row[d]), __fmul_rn(wg, msg_row[d]));
+      float m = __fadd_rn(__fmul_rn(__fsub_rn(1.0f, wf), in_v[i]), __fmul_rn(wg, msg_v[i]));
       merged[i] = m;
       sq = __fadd_rn(sq, __fmul_rn(m, m));
     }
@@ -242,11 +250,12 @@ extern "C" __global__ __launch_bounds__(256, 4) void kern_ctrl_merge_rmsnorm_f32
 #pragma unroll
     for (int i = 0; i < 9; ++i) {
       int d = tid + i * 256;
-      float w = __bfloat162float(__ldg(&norm_w[d]));
-      out_row[d] = __float2bfloat16_rn(__fmul_rn(__fmul_rn(merged[i], rstd), w));
+      out_row[d] = __float2bfloat16_rn(__fmul_rn(__fmul_rn(merged[i], rstd), nw_v[i]));
     }
     return;
   }
+
+  asm volatile("griddepcontrol.wait;" ::: "memory");
 
   __shared__ float s_red[kMaxWarps];
   const int num_warps = (blockDim.x + 31) >> 5;
@@ -401,13 +410,23 @@ extern "C" __global__ __launch_bounds__(256, 4) void kern_ctrl_merge_rmsnorm_3x_
   const int lane = tid & 31;
   const int warp = tid >> 5;
 
-  asm volatile("griddepcontrol.wait;" ::: "memory");
-
   const float* in_row = in_f32 + static_cast<long long>(s) * in_stride + static_cast<long long>(t) * kD;
   const float* msg_row = msg_f32 + static_cast<long long>(s) * msg_stride + static_cast<long long>(t) * kD;
   const float* fg_row = ((s == 0) ? fg0 : ((s == 1) ? fg1 : fg2)) + static_cast<long long>(t) * (2 * kD);
   const __nv_bfloat16* nw = norm_w + static_cast<long long>(s) * norm_stride;
   __nv_bfloat16* out_row = out_bf16 + static_cast<long long>(s) * out_stride + static_cast<long long>(t) * kD;
+
+  // Preload s1 outputs (in_row, msg_row) and static norm_w BEFORE PDL wait (overlaps s3)!
+  float in_v[9], msg_v[9], nw_v[9];
+#pragma unroll
+  for (int i = 0; i < 9; ++i) {
+    int d = tid + i * 256;
+    in_v[i] = in_row[d];
+    msg_v[i] = msg_row[d];
+    nw_v[i] = __bfloat162float(__ldg(&nw[d]));
+  }
+
+  asm volatile("griddepcontrol.wait;" ::: "memory");
 
   float merged[9];
   float sq = 0.0f;
@@ -416,7 +435,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void kern_ctrl_merge_rmsnorm_3x_
     int d = tid + i * 256;
     float wf = tanhf(__ldcs(&fg_row[d]));
     float wg = tanhf(__ldcs(&fg_row[kD + d]));
-    float m = __fadd_rn(__fmul_rn(__fsub_rn(1.0f, wf), in_row[d]), __fmul_rn(wg, msg_row[d]));
+    float m = __fadd_rn(__fmul_rn(__fsub_rn(1.0f, wf), in_v[i]), __fmul_rn(wg, msg_v[i]));
     merged[i] = m;
     sq = __fadd_rn(sq, __fmul_rn(m, m));
   }
@@ -436,8 +455,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void kern_ctrl_merge_rmsnorm_3x_
 #pragma unroll
   for (int i = 0; i < 9; ++i) {
     int d = tid + i * 256;
-    float w = __bfloat162float(__ldg(&nw[d]));
-    out_row[d] = __float2bfloat16_rn(__fmul_rn(__fmul_rn(merged[i], rstd), w));
+    out_row[d] = __float2bfloat16_rn(__fmul_rn(__fmul_rn(merged[i], rstd), nw_v[i]));
   }
 }
 

@@ -382,7 +382,7 @@ def build_manifest(
                 calls.append(
                     {
                         "label": f"v{v}.qrgskv_proj",
-                        "op": "m3_gemm_bf16_wide",
+                        "op": "m3_gemm_bf16_qrgskv",
                         "args": [x_q, _b(w_qrgs_name), _b("attn.qrgskv"), {"var": t_var}, _i32(8600), _i32(H)],
                     }
                 )
@@ -399,7 +399,7 @@ def build_manifest(
                     [
                         {
                             "label": f"v{v}.qrgs_proj",
-                            "op": "m3_gemm_bf16_wide",
+                            "op": "m3_gemm_bf16_qrgs",
                             "args": [x_q, _b(w_qrgs_name, 0), _b("attn.qrgskv"), {"var": t_var}, _i32(6552), _i32(H)],
                         },
                         {
@@ -463,7 +463,7 @@ def build_manifest(
             calls.append(
                 {
                     "label": f"v{v}.o_proj",
-                    "op": "m3_gemm_bf16",
+                    "op": "m3_gemm_bf16_oproj",
                     "args": [_b("attn.out"), _b(f"{pfx}.attn.wo_ud.weight"), _b("attn.proj"), {"var": t_var}, _i32(H), _i32(3072)],
                 }
             )
@@ -479,6 +479,7 @@ def build_manifest(
             )
 
             calls.extend(pre_mlp)
+            fuse_combine_sconv = (mode == "round")
             calls.extend(
                 moe_manifest.emit_moe_layer_calls(
                     mode,
@@ -487,6 +488,7 @@ def build_manifest(
                     layer_weights,
                     "x_mlp",
                     "moe_out",
+                    skip_combine=fuse_combine_sconv,
                 )
             )
             attn_manifest.emit_sconv_mlp(
@@ -500,6 +502,7 @@ def build_manifest(
                 _b("partial"),
                 max_seqs=max_seqs,
                 block_size=block_size,
+                fused_moe=(_b("moe.w2_out_bf16"), _b("moe.src2dst")) if fuse_combine_sconv else None,
             )
             if v == 5:
                 calls.append(post_mlp[-1])
@@ -848,7 +851,7 @@ def with_branch(m: dict[str, Any], rows: int, threshold: float) -> dict[str, Any
     first = rows - 1
     wide, narrow = m["programs"]["round"], m["programs"][f"round_b{rows}"]
     label = lambda calls: [c.get("label") for c in calls]
-    ws = label(wide["calls"]).index(f"markov.s{first}.state_concat")
+    ws = label(wide["calls"]).index(f"markov.s{first}.step")
     ns = label(narrow["calls"]).index(f"markov.s{first - 1}.fold_sample") + 1
     if label(wide["calls"])[:ws] != label(narrow["calls"])[:ns]:
         raise ValueError("the rounds' drafters differ before the narrow round's last draft")
@@ -857,14 +860,17 @@ def with_branch(m: dict[str, Any], rows: int, threshold: float) -> dict[str, Any
         raise ValueError(f"a branch runs on lane 0 alone; {sided[:3]} use lanes")
     fold = "dspark_markov_fold_fp8_rs_sample"
     op = m["ops"][fold]
-    sample, final = op["impl"]["launches"]
+    *partials, final = op["impl"]["launches"]
     lqmax, ps1 = len(op["params"]), len(op["params"]) + 1
-    sample_q = {
-        **sample,
-        "entry": "kern_markov_fold_fp8_rs_sample_qmax_partial",
-        "params": sample["params"][:14] + ["out buffer<f32>"] + sample["params"][14:],
-        "args": sample["args"][:14] + [{"param": ps1}] + sample["args"][14:],
-    }
+    samples_q = [
+        {
+            **sample,
+            "entry": sample["entry"].replace("_partial", "_qmax_partial", 1),
+            "params": sample["params"][:14] + ["out buffer<f32>"] + sample["params"][14:],
+            "args": sample["args"][:14] + [{"param": ps1}] + sample["args"][14:],
+        }
+        for sample in partials
+    ]
     final_q = {
         **final,
         "entry": "kern_markov_rs_sample_final_qmax_pdl",
@@ -872,7 +878,7 @@ def with_branch(m: dict[str, Any], rows: int, threshold: float) -> dict[str, Any
         "args": final["args"][:10] + [{"param": lqmax}, {"param": ps1}] + final["args"][10:],
     }
     ops = {
-        f"{fold}_qmax": {"params": op["params"] + ["out buffer<f32>"] * 2, "impl": {"launches": [sample_q, final_q]}},
+        f"{fold}_qmax": {"params": op["params"] + ["out buffer<f32>"] * 2, "impl": {"launches": [*samples_q, final_q]}},
         "dspark_decide": {
             "params": ["in buffer<f32>", "in buffer<i32>", "out buffer<i32>", "out buffer<i32>", "i32", "i32", "i32", "f32", "i32"],
             "impl": {"launches": [{"module": final["module"], "entry": "kern_dspark_decide_pdl", "grid": [1, 1, 1], "block": [32, 1, 1], "pdl": True}]},
