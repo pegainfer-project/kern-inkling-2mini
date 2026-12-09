@@ -65,7 +65,14 @@ VISIT_TO_SWA_IDX = {
 }
 
 FULL_VERIFY_TABLE_SEQS = 8  # rel_verify_sm120 keeps the per-seq split table in 8-entry smem arrays up to here
-FULL_VERIFY_SPLIT_BANDS = ((FULL_VERIFY_TABLE_SEQS + 1, 128, 4), (129, None, 2))  # above it: seqs lo..hi -> S * seqs splits
+FULL_VERIFY_SPLIT_BANDS = ((FULL_VERIFY_TABLE_SEQS + 1, 128, 7), (129, None, 2))  # above it: seqs lo..hi -> S * seqs splits
+FULL_VERIFY_CTAS_PER_SM = 3  # `kern_attn_full_verify_split` occupancy
+FULL_VERIFY_MAX_SPLITS = 64  # combine_dyn reads at most two splits per lane
+
+
+def full_verify_splits(sms: int) -> int:
+    """Total splits for seqs <= FULL_VERIFY_TABLE_SEQS: one full wave of split CTAs (x 8 kv heads)."""
+    return min(sms * FULL_VERIFY_CTAS_PER_SM // 8, FULL_VERIFY_MAX_SPLITS)
 
 # SM103 full-attention prefill bulk (tokens >= TC_BULK_MIN_TOKENS): gather paged FP8 KV into dense bf16 Kd / Vd,
 # tcgen05 FMHA over TC_BULK_SPLITS key splits, combine. Kd / Vd hold tc_bulk_keys + TC_BULK_SPLITS * 128 rows;
@@ -386,6 +393,7 @@ def register_ops(
     max_tokens: int | None = None,
     context: int = DEFAULT_CONTEXT,
     tc_bulk_keys: int = TC_BULK_KEYS,
+    sms: int = 110,
 ) -> None:
     """Register all M3 sconv, attn_prologue, SWA commit, and rel_attention ops."""
     # Linear projection for dynamic sconv weight_proj & general bf16 gemm
@@ -433,6 +441,19 @@ def register_ops(
                         "entry": "extern:cublaslt_bf16_tn",
                         "when": {"var": "tokens", "min": 33},
                     },
+                ]
+            },
+        },
+    )
+    # Same as m3_gemm_bf16 except 9..16 rows use the 16-wide N tile (large-N fused q/r/gate/sink/k/v projections).
+    ops.setdefault(
+        "m3_gemm_bf16_wide",
+        {
+            "params": ops["m3_gemm_bf16"]["params"],
+            "impl": {
+                "launches": [
+                    {**l, "entry": "kern_bf16_gemm_m16w_sm120"} if l["entry"] == "kern_bf16_gemm_m16_sm120" else l
+                    for l in ops["m3_gemm_bf16"]["impl"]["launches"]
                 ]
             },
         },
@@ -1221,10 +1242,9 @@ def register_ops(
     }
 
     # Full Verify: SM120 CUDA 2-phase bulk+tail proportional dynamic split-KV + 4-warp float4 PDL combine.
-    # Total splits = 41 (seqs<=1 -> 328 CTAs) or 40 (seqs>=2 -> 320 CTAs): exact 1-wave fill on 110-SM PRO 5000
-    # (3 CTAs/SM = 330 slots), dynamically balanced across sequences to eliminate uneven-KV stragglers!
-    # Above FULL_VERIFY_TABLE_SEQS seqs: S splits per seq by FULL_VERIFY_SPLIT_BANDS (~512 splits in all at the
-    # band tops; total_splits is a var expression, packed).
+    # Up to FULL_VERIFY_TABLE_SEQS seqs: one wave of split CTAs, balanced across sequences by KV pages.
+    # Above: S splits per seq by FULL_VERIFY_SPLIT_BANDS (total_splits is a var expression, packed).
+    table_splits = full_verify_splits(sms)
     full_verify_split_params = [
         "in buffer<bf16>", "in state", "in buffer<bf16>",
         "in buffer<i32>", "in buffer<i32>",
@@ -1271,10 +1291,7 @@ def register_ops(
         return [split, combine]
 
     many = max_seqs > FULL_VERIFY_TABLE_SEQS
-    fixed_bands = (
-        (41, {"var": "seqs", "max": 1}),
-        (40, {"var": "seqs", "min": 2, **({"max": FULL_VERIFY_TABLE_SEQS} if many else {})}),
-    )
+    fixed_bands = ((table_splits, {"var": "seqs", **({"max": FULL_VERIFY_TABLE_SEQS} if many else {})}),)
     many_bands = [(lo, hi, s) for lo, hi, s in FULL_VERIFY_SPLIT_BANDS if lo <= max_seqs]
     full_verify_launches = [
         *(l for total, when_cond in fixed_bands for l in full_verify_pair(total, _i32(total), "i32", when_cond)),
@@ -1293,8 +1310,8 @@ def register_ops(
         "params": full_if_params,
         "impl": {
             "scratch": {
-                "o_part": {"dtype": "f32", "shape": [41, "tokens", HEADS, HEAD_DIM]},
-                "lse_part": {"dtype": "f32", "shape": [41, "tokens", HEADS]},
+                "o_part": {"dtype": "f32", "shape": [max(table_splits, 41), "tokens", HEADS, HEAD_DIM]},
+                "lse_part": {"dtype": "f32", "shape": [max(table_splits, 41), "tokens", HEADS]},
             },
             "launches": full_verify_launches,
         },

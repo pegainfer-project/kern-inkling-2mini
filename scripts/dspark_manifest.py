@@ -1077,6 +1077,7 @@ def _cuda_op(ops: dict, name: str, mod: str, entry: str, params: list[str], grid
 
 
 RS_RESID_CTAS = 32
+LM_HEAD_XREG_CTAS = 880
 
 
 def _rs_ops(ops: dict) -> None:
@@ -1439,7 +1440,8 @@ def register_ops(
     _gemm_op(ops, "dspark_gemm_bf16", "extern:cublaslt_bf16_tn", "bf16")
     _gemm_op(ops, "dspark_gemm_bf16_f32", "extern:cublas_bf16_tn_f32", "f32")
 
-    # SM120 W8A16 FP8 draft lm_head GEMM (M = 7*seqs, N = 201024, K = 2304)
+    # SM120 W8A16 FP8 draft lm_head GEMM (M = 7*seqs, N = 201024, K = 2304). M <= 16 keeps A in registers across
+    # N tiles (2 CTAs per SM).
     _p7 = [{"param": j} for j in range(7)]
     _fp8_lm_head_params = [
         "in buffer<bf16>",
@@ -1456,23 +1458,13 @@ def register_ops(
             "launches": [
                 {
                     "module": "spec_state_commit",
-                    "entry": "kern_dspark_lm_head_fp8_m8_sm120",
+                    "entry": "kern_dspark_lm_head_fp8_m16x_sm120",
                     "params": _fp8_lm_head_params,
-                    "grid": [880, 1, 1],
+                    "grid": [LM_HEAD_XREG_CTAS, 1, 1],
                     "block": [256, 1, 1],
                     "pdl": True,
                     "args": _p7,
-                    "when": {"var": "seqs", "max": 1},
-                },
-                {
-                    "module": "spec_state_commit",
-                    "entry": "kern_dspark_lm_head_fp8_m16_sm120",
-                    "params": _fp8_lm_head_params,
-                    "grid": [880, 1, 1],
-                    "block": [256, 1, 1],
-                    "pdl": True,
-                    "args": _p7,
-                    "when": {"var": "seqs", "min": 2, "max": 2},
+                    "when": {"var": "seqs", "max": 2},
                 },
                 {
                     "module": "spec_state_commit",
