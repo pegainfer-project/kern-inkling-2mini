@@ -164,7 +164,7 @@ __device__ __forceinline__ void sample_chunk8(
     const int s = sb + ls;
     const float t = temperature[s];
     const bool stoch = t > 0.0f;
-    L.zs = stoch ? kLog2e / t : 1.0f;
+    L.zs = stoch ? kLog2e / t : kLog2e;
     L.gs = stoch ? 1.0f : 0.0f;
     const long long row = static_cast<long long>(s) * num_steps + step;
     L.base = base + row * VP;
@@ -338,7 +338,7 @@ __device__ __forceinline__ void sample_final(
     out[static_cast<long long>(blockIdx.x) * out_stride] = v.idx;
     logq[r] = temperature[blockIdx.x] > 0.0f ? (v.z2 - l2) * kLn2 : 0.0f;
     lse2[r] = l2;
-    if (lqmax) lqmax[r] = temperature[blockIdx.x] > 0.0f ? (v.m - l2) * kLn2 : 0.0f;
+    if (lqmax) lqmax[r] = (v.m - l2) * kLn2;
   }
 }
 }  // namespace rs
