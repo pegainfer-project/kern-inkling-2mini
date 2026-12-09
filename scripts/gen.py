@@ -840,7 +840,7 @@ def with_branch(m: dict[str, Any], rows: int, threshold: float) -> dict[str, Any
     """`m`'s wide round as one round that picks its width in the graph, for one sequence.
 
     The drafter runs at the wide round's rows through the narrow round's last draft; a kernel then sets
-    `d.wide` when the product of those drafts' max q reaches `threshold`. Set, the round drafts on and
+    `d.wide` when the product of those drafts' max q at T = 1 reaches `threshold`. Set, the round drafts on and
     verifies wide; unset, it verifies the narrow round's rows with the narrow round's calls, which see
     `tokens` and `lengths` at the narrow width. One sequence keeps both rounds' per-sequence rows at
     the same offsets.
@@ -858,14 +858,21 @@ def with_branch(m: dict[str, Any], rows: int, threshold: float) -> dict[str, Any
     fold = "dspark_markov_fold_fp8_rs_sample"
     op = m["ops"][fold]
     sample, final = op["impl"]["launches"]
+    lqmax, ps1 = len(op["params"]), len(op["params"]) + 1
+    sample_q = {
+        **sample,
+        "entry": "kern_markov_fold_fp8_rs_sample_qmax_partial",
+        "params": sample["params"][:14] + ["out buffer<f32>"] + sample["params"][14:],
+        "args": sample["args"][:14] + [{"param": ps1}] + sample["args"][14:],
+    }
     final_q = {
         **final,
         "entry": "kern_markov_rs_sample_final_qmax_pdl",
-        "params": final["params"][:10] + ["out buffer<f32>"] + final["params"][10:],
-        "args": final["args"][:10] + [{"param": len(op["params"])}] + final["args"][10:],
+        "params": final["params"][:10] + ["out buffer<f32>", "in buffer<f32>"] + final["params"][10:],
+        "args": final["args"][:10] + [{"param": lqmax}, {"param": ps1}] + final["args"][10:],
     }
     ops = {
-        f"{fold}_qmax": {"params": op["params"] + ["out buffer<f32>"], "impl": {"launches": [sample, final_q]}},
+        f"{fold}_qmax": {"params": op["params"] + ["out buffer<f32>"] * 2, "impl": {"launches": [sample_q, final_q]}},
         "dspark_decide": {
             "params": ["in buffer<f32>", "in buffer<i32>", "out buffer<i32>", "out buffer<i32>", "i32", "i32", "i32", "f32", "i32"],
             "impl": {"launches": [{"module": final["module"], "entry": "kern_dspark_decide_pdl", "grid": [1, 1, 1], "block": [32, 1, 1], "pdl": True}]},
@@ -873,12 +880,13 @@ def with_branch(m: dict[str, Any], rows: int, threshold: float) -> dict[str, Any
     }
     buffers = {
         "d.rs.lqmax": m["buffers"]["d.rs.logq"],
+        "d.rs.ps1": m["buffers"]["d.rs.ps"],
         "d.lengths_narrow": {k: v for k, v in m["buffers"]["lengths"].items() if k != "fill"} | {"kind": "workspace"},
         "d.wide": {"dtype": "i32", "shape": [1], "kind": "workspace"},
     }
     steps = next(c for c in wide["calls"] if c["op"] == fold)["args"][-1]["i32"]
     head = [
-        {**c, "op": f"{fold}_qmax", "args": c["args"] + [{"buf": "d.rs.lqmax"}]} if c["op"] == fold else c
+        {**c, "op": f"{fold}_qmax", "args": c["args"] + [{"buf": "d.rs.lqmax"}, {"buf": "d.rs.ps1"}]} if c["op"] == fold else c
         for c in wide["calls"][:ws]
     ]
     decide = {

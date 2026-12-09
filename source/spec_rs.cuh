@@ -59,16 +59,18 @@ __device__ __forceinline__ Ctr ctr(long long seed, int pos, uint32_t dom, int st
 
 __device__ __forceinline__ uint4 draw(const Ctr& c, uint32_t i) { return philox(make_uint4(i, c.c1, c.c2, kTag), c.key); }
 
-// Gumbel-max state with an online log2-sum-exp2 of the unperturbed scores.
+// Gumbel-max state with an online log2-sum-exp2 of the unperturbed scores, and (m1, s1) of the scores at T = 1.
 struct SState {
   float key;
   int idx;
   float z2;
   float m;
   float s;
+  float m1;
+  float s1;
 };
 
-__device__ __forceinline__ SState init() { return {kNegInf, INT_MAX, kNegInf, kNegInf, 0.0f}; }
+__device__ __forceinline__ SState init() { return {kNegInf, INT_MAX, kNegInf, kNegInf, 0.0f, kNegInf, 0.0f}; }
 
 __device__ __forceinline__ void lse_push(float& m, float& s, float z2) {
   if (z2 > m) {
@@ -85,13 +87,17 @@ __device__ __forceinline__ SState merge(SState a, const SState& b) {
   const float nm = fmaxf(a.m, b.m);
   r.m = nm;
   r.s = (nm == kNegInf) ? 0.0f : a.s * ex2(a.m - nm) + b.s * ex2(b.m - nm);
+  const float nm1 = fmaxf(a.m1, b.m1);
+  r.m1 = nm1;
+  r.s1 = (nm1 == kNegInf) ? 0.0f : a.s1 * ex2(a.m1 - nm1) + b.s1 * ex2(b.m1 - nm1);
   return r;
 }
 
 __device__ __forceinline__ SState shfl_down(const SState& a, int off) {
   return {__shfl_down_sync(0xffffffffu, a.key, off), __shfl_down_sync(0xffffffffu, a.idx, off),
           __shfl_down_sync(0xffffffffu, a.z2, off), __shfl_down_sync(0xffffffffu, a.m, off),
-          __shfl_down_sync(0xffffffffu, a.s, off)};
+          __shfl_down_sync(0xffffffffu, a.s, off), __shfl_down_sync(0xffffffffu, a.m1, off),
+          __shfl_down_sync(0xffffffffu, a.s1, off)};
 }
 
 template <int BLOCK>
@@ -117,13 +123,14 @@ __device__ __forceinline__ float target_p(float pr, float2 rn) { return pr >= rn
 // logits) for the residual pass. K is permuted consistently for weight and latent so each lane's MMA A
 // fragments for a row come from one 16 B load per 64-wide K chunk: physical k = kc*64 + tid4*16 + ks*4 + j
 // holds logical slot j of the lane's {2t, 2t+1, 8+2t, 9+2t} in k16 block kc*4+ks. All loads of a tile issue
-// before its MMAs.
+// before its MMAs. Q also sums the scores at T = 1 into ps1, relative to the max at T = 1.
+template <bool Q>
 __device__ __forceinline__ void sample_chunk8(
     const __nv_bfloat16* __restrict__ latent, const uint8_t* __restrict__ w, const float* __restrict__ wscale,
     const __nv_bfloat16* __restrict__ bias, const __nv_bfloat16* __restrict__ base, __nv_bfloat16* __restrict__ ybuf,
     const float* __restrict__ temperature, const long long* __restrict__ seed, const int* __restrict__ pos,
     float* __restrict__ pkey, int* __restrict__ pidx, float* __restrict__ pz, float* __restrict__ pm,
-    float* __restrict__ ps, int sb, int n_s, int step, float softcap, int vocab_padded, int vocab_unpadded,
+    float* __restrict__ ps, float* __restrict__ ps1, int sb, int n_s, int step, float softcap, int vocab_padded, int vocab_unpadded,
     int num_steps, __nv_bfloat16 s_lat[8][kLatPitch], SState s_st[kMarkovWarps][8]) {
   const int tid = threadIdx.x;
   const int warp_id = tid >> 5;
@@ -164,7 +171,7 @@ __device__ __forceinline__ void sample_chunk8(
     const int s = sb + ls;
     const float t = temperature[s];
     const bool stoch = t > 0.0f;
-    L.zs = stoch ? kLog2e / t : kLog2e;
+    L.zs = stoch ? kLog2e / t : 1.0f;
     L.gs = stoch ? 1.0f : 0.0f;
     const long long row = static_cast<long long>(s) * num_steps + step;
     L.base = base + row * VP;
@@ -194,6 +201,7 @@ __device__ __forceinline__ void sample_chunk8(
     L.y[v] = __float2bfloat16_rn(y);
     const float z2 = y * L.zs;
     lse_push(st.m, st.s, z2);
+    if constexpr (Q) lse_push(st.m1, st.s1, y * kLog2e);
     const float key = fmaf(g, L.gs, z2);
     if (key > st.key || (key == st.key && v < st.idx)) {
       st.key = key;
@@ -296,11 +304,36 @@ __device__ __forceinline__ void sample_chunk8(
         pz[o] = p.z2;
         pm[o] = p.m;
         ps[o] = p.s;
+        if constexpr (Q) {
+          const float t = temperature[sb + s];
+          ps1[o] = p.m1 == kNegInf ? 0.0f : p.s1 * ex2(p.m1 - p.m * (t > 0.0f ? t : kLog2e));
+        }
       }
     }
   }
 }
 
+}  // namespace rs
+
+namespace rs {
+template <bool Q>
+__device__ __forceinline__ void sample_partial(
+    const __nv_bfloat16* __restrict__ latent, const uint8_t* __restrict__ fold_weight_fp8,
+    const float* __restrict__ fold_scale, const __nv_bfloat16* __restrict__ fold_bias,
+    const __nv_bfloat16* __restrict__ base_logits, __nv_bfloat16* __restrict__ ybuf,
+    const float* __restrict__ temperature, const long long* __restrict__ seed, const int* __restrict__ pos,
+    float* __restrict__ pkey, int* __restrict__ pidx, float* __restrict__ pz, float* __restrict__ pm,
+    float* __restrict__ ps, float* __restrict__ ps1, int seqs, int step, float softcap, int vocab_padded, int vocab_unpadded, int num_steps) {
+  __shared__ __align__(16) __nv_bfloat16 s_lat[8][kLatPitch];
+  __shared__ SState s_st[kMarkovWarps][8];
+  for (int sb = 0; sb < seqs; sb += 8) {
+    sample_chunk8<Q>(latent, fold_weight_fp8, fold_scale, fold_bias, base_logits, ybuf, temperature, seed, pos, pkey,
+                      pidx, pz, pm, ps, ps1, sb, min(8, seqs - sb), step, softcap, vocab_padded, vocab_unpadded, num_steps,
+                      s_lat, s_st);
+    if (sb + 8 < seqs) __syncthreads();
+  }
+  asm volatile("griddepcontrol.launch_dependents;\n" ::);
+}
 }  // namespace rs
 
 // grid [220] (same as the argmax fold), block 256. Partials per (seq, cta).
@@ -311,15 +344,20 @@ extern "C" __global__ __launch_bounds__(256, 2) void kern_markov_fold_fp8_rs_sam
     const float* __restrict__ temperature, const long long* __restrict__ seed, const int* __restrict__ pos,
     float* __restrict__ pkey, int* __restrict__ pidx, float* __restrict__ pz, float* __restrict__ pm,
     float* __restrict__ ps, int seqs, int step, float softcap, int vocab_padded, int vocab_unpadded, int num_steps) {
-  __shared__ __align__(16) __nv_bfloat16 s_lat[8][rs::kLatPitch];
-  __shared__ rs::SState s_st[kMarkovWarps][8];
-  for (int sb = 0; sb < seqs; sb += 8) {
-    rs::sample_chunk8(latent, fold_weight_fp8, fold_scale, fold_bias, base_logits, ybuf, temperature, seed, pos, pkey,
-                      pidx, pz, pm, ps, sb, min(8, seqs - sb), step, softcap, vocab_padded, vocab_unpadded, num_steps,
-                      s_lat, s_st);
-    if (sb + 8 < seqs) __syncthreads();
-  }
-  asm volatile("griddepcontrol.launch_dependents;\n" ::);
+  rs::sample_partial<false>(latent, fold_weight_fp8, fold_scale, fold_bias, base_logits, ybuf, temperature, seed, pos, pkey,
+                         pidx, pz, pm, ps, nullptr, seqs, step, softcap, vocab_padded, vocab_unpadded, num_steps);
+}
+
+// kern_markov_fold_fp8_rs_sample_partial, plus the T = 1 sum ps1 for kern_markov_rs_sample_final_qmax_pdl.
+extern "C" __global__ __launch_bounds__(256, 2) void kern_markov_fold_fp8_rs_sample_qmax_partial(
+    const __nv_bfloat16* __restrict__ latent, const uint8_t* __restrict__ fold_weight_fp8,
+    const float* __restrict__ fold_scale, const __nv_bfloat16* __restrict__ fold_bias,
+    const __nv_bfloat16* __restrict__ base_logits, __nv_bfloat16* __restrict__ ybuf,
+    const float* __restrict__ temperature, const long long* __restrict__ seed, const int* __restrict__ pos,
+    float* __restrict__ pkey, int* __restrict__ pidx, float* __restrict__ pz, float* __restrict__ pm,
+    float* __restrict__ ps, float* __restrict__ ps1, int seqs, int step, float softcap, int vocab_padded, int vocab_unpadded, int num_steps) {
+  rs::sample_partial<true>(latent, fold_weight_fp8, fold_scale, fold_bias, base_logits, ybuf, temperature, seed, pos, pkey,
+                         pidx, pz, pm, ps, ps1, seqs, step, softcap, vocab_padded, vocab_unpadded, num_steps);
 }
 
 namespace rs {
@@ -327,10 +365,12 @@ __device__ __forceinline__ void sample_final(
     const float* __restrict__ pkey, const int* __restrict__ pidx, const float* __restrict__ pz,
     const float* __restrict__ pm, const float* __restrict__ ps, const float* __restrict__ temperature,
     long long* __restrict__ out, int out_stride, float* __restrict__ logq, float* __restrict__ lse2,
-    float* __restrict__ lqmax, int step, int num_steps, int nb) {
+    float* __restrict__ lqmax, const float* __restrict__ ps1, int step, int num_steps, int nb) {
   asm volatile("griddepcontrol.wait;\n" ::);
   const long long o = static_cast<long long>(blockIdx.x) * nb + threadIdx.x;
-  SState v = (threadIdx.x < nb) ? SState{pkey[o], pidx[o], pz[o], pm[o], ps[o]} : init();
+  const float t = temperature[blockIdx.x];
+  const float c = t > 0.0f ? t : kLog2e;
+  SState v = (threadIdx.x < nb) ? SState{pkey[o], pidx[o], pz[o], pm[o], ps[o], pm[o] * c, ps1 ? ps1[o] : 0.0f} : init();
   v = block_reduce<256>(v);
   if (threadIdx.x == 0) {
     const float l2 = v.m + __log2f(v.s);
@@ -338,7 +378,7 @@ __device__ __forceinline__ void sample_final(
     out[static_cast<long long>(blockIdx.x) * out_stride] = v.idx;
     logq[r] = temperature[blockIdx.x] > 0.0f ? (v.z2 - l2) * kLn2 : 0.0f;
     lse2[r] = l2;
-    if (lqmax) lqmax[r] = (v.m - l2) * kLn2;
+    if (lqmax) lqmax[r] = -__log2f(v.s1) * kLn2;
   }
 }
 }  // namespace rs
@@ -349,16 +389,16 @@ extern "C" __global__ void kern_markov_rs_sample_final_pdl(
     const float* __restrict__ pm, const float* __restrict__ ps, const float* __restrict__ temperature,
     long long* __restrict__ out, int out_stride, float* __restrict__ logq, float* __restrict__ lse2, int step,
     int num_steps, int nb) {
-  rs::sample_final(pkey, pidx, pz, pm, ps, temperature, out, out_stride, logq, lse2, nullptr, step, num_steps, nb);
+  rs::sample_final(pkey, pidx, pz, pm, ps, temperature, out, out_stride, logq, lse2, nullptr, nullptr, step, num_steps, nb);
 }
 
-// kern_markov_rs_sample_final_pdl, plus log max_x q(x) (natural log) per step.
+// kern_markov_rs_sample_final_pdl, plus log max_x q(x) (natural log) per step, q at T = 1 from ps1.
 extern "C" __global__ void kern_markov_rs_sample_final_qmax_pdl(
     const float* __restrict__ pkey, const int* __restrict__ pidx, const float* __restrict__ pz,
     const float* __restrict__ pm, const float* __restrict__ ps, const float* __restrict__ temperature,
     long long* __restrict__ out, int out_stride, float* __restrict__ logq, float* __restrict__ lse2,
-    float* __restrict__ lqmax, int step, int num_steps, int nb) {
-  rs::sample_final(pkey, pidx, pz, pm, ps, temperature, out, out_stride, logq, lse2, lqmax, step, num_steps, nb);
+    float* __restrict__ lqmax, const float* __restrict__ ps1, int step, int num_steps, int nb) {
+  rs::sample_final(pkey, pidx, pz, pm, ps, temperature, out, out_stride, logq, lse2, lqmax, ps1, step, num_steps, nb);
 }
 
 // grid [1], block 32. wide = every sequence's first `first` drafts have prod max q >= exp(log_threshold);
@@ -509,7 +549,7 @@ extern "C" __global__ void kern_rs_resid_final_pdl(
     const int* __restrict__ rej, long long* __restrict__ tokens, int block, int num_steps, int nb) {
   asm volatile("griddepcontrol.wait;\n" ::);
   const long long o = static_cast<long long>(blockIdx.x) * nb + threadIdx.x;
-  rs::SState v = (threadIdx.x < nb) ? rs::SState{pkey[o], pidx[o], 0.0f, rs::kNegInf, 0.0f} : rs::init();
+  rs::SState v = (threadIdx.x < nb) ? rs::SState{pkey[o], pidx[o], 0.0f, rs::kNegInf, 0.0f, rs::kNegInf, 0.0f} : rs::init();
   v = rs::block_reduce<256>(v);
   const int j = rej[blockIdx.x];
   if (threadIdx.x == 0 && temperature[blockIdx.x] > 0.0f && j < num_steps && v.key != rs::kNegInf)

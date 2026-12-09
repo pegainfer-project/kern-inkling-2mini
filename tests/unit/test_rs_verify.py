@@ -160,5 +160,62 @@ class TestRsVerifyDistribution(unittest.TestCase):
         self._check(1.0, 0.05)
 
 
+def _qmax(mod: _Module, temp: float):
+    """The qmax fold against the plain one: (draft, logq, lse2 equal, max |lqmax - log max softmax(y)|)."""
+    import torch
+
+    dev, S = "cuda", SEQS
+    g = torch.Generator(device=dev).manual_seed(2)
+    latent = (torch.randn(S, RANK, generator=g, device=dev) * 0.5).to(torch.bfloat16)
+    w = (torch.randn(VP, RANK, generator=g, device=dev) * 0.08).to(torch.float8_e4m3fn)
+    wscale = torch.ones(VP, device=dev)
+    bias = torch.zeros(VP, device=dev, dtype=torch.bfloat16)
+    base = (torch.randn(S, STEPS, VP, generator=g, device=dev) * 1.5).to(torch.bfloat16)
+    t = torch.full((S,), temp, device=dev)
+    seed = torch.arange(S, device=dev, dtype=torch.int64) + 777
+    pos = torch.zeros(S, device=dev, dtype=torch.int32)
+
+    def run(q: bool):
+        y = torch.zeros(S, STEPS, VP, device=dev, dtype=torch.bfloat16)
+        pk, pz, pm, ps, ps1 = (torch.empty(S, CTAS, device=dev) for _ in range(5))
+        pi = torch.empty(S, CTAS, device=dev, dtype=torch.int32)
+        draft = torch.empty(S, STEPS, device=dev, dtype=torch.int64)
+        logq, lse2, lqmax = (torch.zeros(S, STEPS, device=dev) for _ in range(3))
+        head = [latent, w, wscale, bias, base, y, t, seed, pos, pk, pi, pz, pm, ps]
+        tail = [S, 0, SOFTCAP, VP, V, STEPS]
+        if q:
+            mod.launch("kern_markov_fold_fp8_rs_sample_qmax_partial", (CTAS, 1, 1), (256, 1, 1), head + [ps1] + tail)
+            mod.launch("kern_markov_rs_sample_final_qmax_pdl", (S, 1, 1), (256, 1, 1),
+                       [pk, pi, pz, pm, ps, t, draft, STEPS, logq, lse2, lqmax, ps1, 0, STEPS, CTAS])
+        else:
+            mod.launch("kern_markov_fold_fp8_rs_sample_partial", (CTAS, 1, 1), (256, 1, 1), head + tail)
+            mod.launch("kern_markov_rs_sample_final_pdl", (S, 1, 1), (256, 1, 1),
+                       [pk, pi, pz, pm, ps, t, draft, STEPS, logq, lse2, 0, STEPS, CTAS])
+        torch.cuda.synchronize()
+        return draft[:, 0], logq[:, 0], lse2[:, 0], lqmax[:, 0], y[:, 0, :V]
+
+    d0, l0, e0, _, _ = run(False)
+    d1, l1, e1, lq, y = run(True)
+    ref = torch.log_softmax(y.double(), -1).max(-1).values
+    return torch.equal(d0, d1) and torch.equal(l0, l1) and torch.equal(e0, e1), (lq.double() - ref).abs().max().item()
+
+
+@unittest.skipUnless(RUN_GPU, "set KERN_RUN_GPU=1")
+class TestQmax(unittest.TestCase):
+    """The branch round's fold also gives log max q at T = 1 whatever the request's temperature, and leaves the
+    draft, log q and lse2 as the plain fold has them."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = _Module(CUBIN)
+
+    def test_temperatures(self):
+        for temp in (1.0, 0.7, 0.0):
+            with self.subTest(temp=temp):
+                same, err = _qmax(self.mod, temp)
+                self.assertTrue(same)
+                self.assertLess(err, 1e-4)
+
+
 if __name__ == "__main__":
     unittest.main()

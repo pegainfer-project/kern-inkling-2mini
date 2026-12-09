@@ -231,7 +231,7 @@ includes = []
 defines = { DSPARK_BLOCK = 16 }
 
 [kernels."spec_markov_rows"]
-sha256 = "583e8caa28659cffce64225ca1c77c1f339c0ddeebf807f67ecb9ff22fea3636"
+sha256 = "1e26c080dd1d88cd9289cef409d9ee9df1ca46e5437fe4acadfcd40c3f2e0b6c"
 milestone = "M4"
 source = "source/markov_rows.cu"
 flags = "plain"
