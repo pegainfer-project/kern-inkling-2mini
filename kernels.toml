@@ -159,7 +159,7 @@ flags = "plain"
 includes = []
 
 [kernels."spec_markov_rows"]
-sha256 = "5b769774c5d22cd4a72ff1feba6a2ef1512390cab0f139c2fe62534711b505af"
+sha256 = "f5a2ff268f58cb71db1a127757822634afd2e378edddab0b941b05589c1f6997"
 milestone = "M4"
 source = "source/markov_rows.cu"
 flags = "plain"

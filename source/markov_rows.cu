@@ -604,3 +604,5 @@ extern "C" __global__ void kern_argmax_rows_final_i64(
   best = block_reduce<64>(best);
   if (threadIdx.x == 0) out[(long long)blockIdx.x * out_stride] = best.i;
 }
+
+#include "spec_rs.cuh"

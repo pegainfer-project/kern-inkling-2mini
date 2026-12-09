@@ -90,6 +90,7 @@ class DsparkTargetLayout:
     swa_window: int = 1024
     swa_token_bytes: int = 2048
     max_seqs: int = 8
+    rs_verify: bool = True
     valid_buf: str = "valid"
 
 
@@ -737,6 +738,7 @@ def verify_softcap_sample_op(
     metadata: dict,
     target: dict,
     axis_var: str = "tokens",
+    probs_out: bool = False,
 ) -> dict:
     """Build fused FP32 softcap+mask+argmax+guarded-FlashInfer sampling op for verify logits.
 
@@ -774,7 +776,7 @@ def verify_softcap_sample_op(
 
     S = axis_var
     logits, seq_lens, temperature, top_k, top_p, min_p, seed, tokens, seqs = (p(i) for i in range(9))
-    probs = scr("probs")
+    probs = p(9) if probs_out else scr("probs")
 
     return {
         "params": [
@@ -787,13 +789,14 @@ def verify_softcap_sample_op(
             "in buffer<i64>",
             "out buffer<i64>",
             "i32",
+            *(["out buffer<f32>"] if probs_out else []),
         ],
         "impl": {
             "scratch": {
                 "greedy": {"dtype": "i64", "shape": [S]},
                 "max": {"dtype": "f32", "shape": [S, 64]},
                 "idx": {"dtype": "i32", "shape": [S, 64]},
-                "probs": {"dtype": "f32", "shape": [S, vocab_padded]},
+                **({} if probs_out else {"probs": {"dtype": "f32", "shape": [S, vocab_padded]}}),
                 "chain_temperature": {"dtype": "f32", "shape": [S]},
                 "chain_top_k": {"dtype": "i32", "shape": [S]},
                 "offset": {"dtype": "u64", "shape": [S]},
@@ -1072,6 +1075,168 @@ def _cuda_op(ops: dict, name: str, mod: str, entry: str, params: list[str], grid
     }
 
 
+
+RS_RESID_CTAS = 32
+
+
+def _rs_ops(ops: dict) -> None:
+    """Rejection-sampling verify: drafter sampling fold, min-p row norms, accept chain, residual redraw."""
+    mod = "spec_markov_rows"
+    fold_params = [
+        "in buffer<bf16>",
+        "in buffer<fp8e4m3>",
+        "in buffer<f32>",
+        "in buffer<bf16>",
+        "in buffer<bf16>",
+        "out buffer<bf16>",
+        "in buffer<f32>",
+        "in buffer<i64>",
+        "in buffer<i32>",
+        "out buffer<f32>",
+        "out buffer<i32>",
+        "out buffer<f32>",
+        "out buffer<f32>",
+        "out buffer<f32>",
+        "out buffer<i64>",
+        "out buffer<f32>",
+        "out buffer<f32>",
+        "i32",
+        "i32",
+        "f32",
+        "i32",
+        "i32",
+        "i32",
+    ]
+    p = lambda *idx: [{"param": j} for j in idx]
+    ops["dspark_markov_fold_fp8_rs_sample"] = {
+        "params": fold_params,
+        "impl": {
+            "launches": [
+                {
+                    "module": mod,
+                    "entry": "kern_markov_fold_fp8_rs_sample_partial",
+                    "params": fold_params[:14] + fold_params[17:],
+                    "grid": [220, 1, 1],
+                    "block": [256, 1, 1],
+                    "args": p(*range(14), *range(17, 23)),
+                },
+                {
+                    "module": mod,
+                    "entry": "kern_markov_rs_sample_final_pdl",
+                    "params": [
+                        "in buffer<f32>",
+                        "in buffer<i32>",
+                        "in buffer<f32>",
+                        "in buffer<f32>",
+                        "in buffer<f32>",
+                        "in buffer<f32>",
+                        "out buffer<i64>",
+                        "i32",
+                        "out buffer<f32>",
+                        "out buffer<f32>",
+                        "i32",
+                        "i32",
+                        "i32",
+                    ],
+                    "grid": ["seqs", 1, 1],
+                    "block": [256, 1, 1],
+                    "pdl": True,
+                    "args": p(9, 10, 11, 12, 13, 6, 14) + p(22) + p(15, 16, 18, 22) + [_i32(220)],
+                },
+            ]
+        },
+    }
+    _cuda_op(
+        ops,
+        "rs_rownorm",
+        mod,
+        "kern_rs_rownorm",
+        ["in buffer<f32>", "in buffer<f32>", "in buffer<f32>", "out buffer<f32>", "i32"],
+        ["tokens", 1, 1],
+        256,
+    )
+    accept_params = [
+        "in buffer<i64>",
+        "in buffer<f32>",
+        "in buffer<f32>",
+        "in buffer<f32>",
+        "inout buffer<i64>",
+        "in buffer<f32>",
+        "in buffer<i64>",
+        "in buffer<i32>",
+        "out buffer<i32>",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+    ]
+    ops["rs_accept"] = {
+        "params": accept_params,
+        "impl": {
+            "launches": [
+                {
+                    "module": mod,
+                    "entry": "kern_rs_accept",
+                    "params": accept_params,
+                    "grid": [{"ceil_div": ["seqs", 128]}, 1, 1],
+                    "block": [128, 1, 1],
+                    "args": p(*range(len(accept_params))),
+                }
+            ]
+        },
+    }
+    resid_params = [
+        "in buffer<bf16>",
+        "in buffer<f32>",
+        "in buffer<f32>",
+        "in buffer<f32>",
+        "in buffer<f32>",
+        "in buffer<i64>",
+        "in buffer<i32>",
+        "in buffer<i32>",
+        "out buffer<f32>",
+        "out buffer<i32>",
+        "inout buffer<i64>",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+    ]
+    ops["rs_resid"] = {
+        "params": resid_params,
+        "impl": {
+            "launches": [
+                {
+                    "module": mod,
+                    "entry": "kern_rs_resid_partial",
+                    "params": resid_params[:10] + resid_params[11:],
+                    "grid": ["seqs", RS_RESID_CTAS, 1],
+                    "block": [256, 1, 1],
+                    "args": p(*range(10), 11, 12, 13, 14),
+                },
+                {
+                    "module": mod,
+                    "entry": "kern_rs_resid_final_pdl",
+                    "params": [
+                        "in buffer<f32>",
+                        "in buffer<i32>",
+                        "in buffer<f32>",
+                        "in buffer<i32>",
+                        "inout buffer<i64>",
+                        "i32",
+                        "i32",
+                        "i32",
+                    ],
+                    "grid": ["seqs", 1, 1],
+                    "block": [256, 1, 1],
+                    "pdl": True,
+                    "args": p(8, 9, 4, 7, 10, 14, 13) + [_i32(RS_RESID_CTAS)],
+                },
+            ]
+        },
+    }
+
+
 def _gemm_op(ops: dict, name: str, entry: str, c_dtype: str = "bf16"):
     ops[name] = {
         "params": [
@@ -1247,6 +1412,18 @@ def register_ops(
     buf("d.argmax_pmax", "f32", ["seqs", 220])
     buf("d.argmax_pidx", "i32", ["seqs", 220])
     buf("d.draft", "i64", ["seqs", DSPARK_NUM_SPEC])
+    if layout.rs_verify:
+        buf("d.rs.y", "bf16", ["seqs", DSPARK_NUM_SPEC, VOCAB_PADDED])
+        buf("d.rs.logq", "f32", ["seqs", DSPARK_NUM_SPEC])
+        buf("d.rs.lse2", "f32", ["seqs", DSPARK_NUM_SPEC])
+        buf("d.rs.pz", "f32", ["seqs", 220])
+        buf("d.rs.pm", "f32", ["seqs", 220])
+        buf("d.rs.ps", "f32", ["seqs", 220])
+        buf("d.rs.probs", "f32", ["tokens", VOCAB_PADDED])
+        buf("d.rs.rownorm", "f32", ["tokens", 2])
+        buf("d.rs.rej", "i32", ["seqs"])
+        buf("d.rs.rkey", "f32", ["seqs", RS_RESID_CTAS])
+        buf("d.rs.ridx", "i32", ["seqs", RS_RESID_CTAS])
     buf("d.verify_ids", "i64", ["tokens"])
     for n, dt in (
         ("temperature", "f32"),
@@ -1868,6 +2045,7 @@ def register_ops(
         },
     }
 
+    _rs_ops(ops)
     ops["dspark_markov_fold_fp8_argmax"] = {
         "params": [
             "in buffer<bf16>",
@@ -2423,6 +2601,7 @@ def register_ops(
             spec["sampling"],
             sampling_target,
             axis_var="tokens",
+            probs_out=layout.rs_verify,
         )
     else:
         ops["verify_sample"] = sampling_op(
@@ -2434,6 +2613,56 @@ def register_ops(
             axis_var="tokens",
         )
     return loaded
+
+
+def _rs_verify_calls(block: int, num_spec: int) -> list[dict]:
+    return [
+        _call(
+            "rs_rownorm",
+            _b("d.rs.probs"),
+            _b("d.sample.temperature"),
+            _b("d.sample.min_p"),
+            _b("d.rs.rownorm"),
+            _i32(VOCAB_PADDED),
+            label="rs.rownorm",
+        ),
+        _call(
+            "rs_accept",
+            _b("d.draft"),
+            _b("d.rs.logq"),
+            _b("d.rs.probs"),
+            _b("d.rs.rownorm"),
+            _b("verify_tokens"),
+            _b("temperature"),
+            _b("seed"),
+            _b("lengths"),
+            _b("d.rs.rej"),
+            _var("seqs"),
+            _i32(num_spec),
+            _i32(block),
+            _i32(VOCAB_PADDED),
+            label="rs.accept",
+        ),
+        _call(
+            "rs_resid",
+            _b("d.rs.y"),
+            _b("d.rs.probs"),
+            _b("d.rs.rownorm"),
+            _b("d.rs.lse2"),
+            _b("temperature"),
+            _b("seed"),
+            _b("lengths"),
+            _b("d.rs.rej"),
+            _b("d.rs.rkey"),
+            _b("d.rs.ridx"),
+            _b("verify_tokens"),
+            _i32(VOCAB_PADDED),
+            _i32(VOCAB_UNPADDED),
+            _i32(num_spec),
+            _i32(block),
+            label="rs.resid",
+        ),
+    ]
 
 
 def _call(op: str, *args, label: str | None = None) -> dict:
@@ -3106,6 +3335,34 @@ def emit_round_program(
                 label=f"markov.s{step}.gate",
             ),
             _call(
+                "dspark_markov_fold_fp8_rs_sample",
+                _b("d.markov_latent"),
+                _b("d.fold_weight_fp8"),
+                _b("d.fold_weight_fp8_scale"),
+                _b("d.fold_bias"),
+                _b("d.base_logits"),
+                _b("d.rs.y"),
+                _b("temperature"),
+                _b("seed"),
+                _b("lengths"),
+                _b("d.argmax_pmax"),
+                _b("d.argmax_pidx"),
+                _b("d.rs.pz"),
+                _b("d.rs.pm"),
+                _b("d.rs.ps"),
+                _b("d.draft", step * 8),
+                _b("d.rs.logq"),
+                _b("d.rs.lse2"),
+                _var("seqs"),
+                _i32(step),
+                _f32(SOFTCAP),
+                _i32(VOCAB_PADDED),
+                _i32(VOCAB_UNPADDED),
+                _i32(DSPARK_NUM_SPEC),
+                label=f"markov.s{step}.fold_sample",
+            )
+            if layout.rs_verify
+            else _call(
                 "dspark_markov_fold_fp8_argmax",
                 _b("d.markov_latent"),
                 _b("d.fold_weight_fp8"),
@@ -3157,8 +3414,10 @@ def emit_round_program(
                 *[_b("d.sample." + n) for n in sampling_names[:-1]],
                 _b("verify_tokens"),
                 _var("tokens"),
+                *([_b("d.rs.probs")] if layout.rs_verify else []),
                 label="verify.softcap_sample",
             ),
+            *(_rs_verify_calls(DSPARK_BLOCK_SIZE, DSPARK_NUM_SPEC) if layout.rs_verify else []),
             _call(
                 "kern_spec_count",
                 _b("d.draft"),
