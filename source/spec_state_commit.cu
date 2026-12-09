@@ -959,6 +959,111 @@ __device__ __noinline__ void fallback_gemm_w8a16_fp8(
   pdl_launch_dependents();
 }
 
+// M <= 16, K <= kXregIters * 512 (DSpark lm_head: N = 201024, K = 2304). The A fragments of a warp's K slice
+// are the same for every N tile, so they are loaded once into registers; the tile loop only streams W (all
+// K chunks of a tile issued at once). The generic kernel re-reads A from L2 per tile, ~3.7x the W bytes.
+constexpr int kXregIters = 5;
+
+__device__ __forceinline__ void run_w8a16_fp8_xreg_pdl(
+    const B* __restrict__ A,
+    const uint8_t* __restrict__ W,
+    const float* __restrict__ S,
+    B* __restrict__ C,
+    int M, int N, int K) {
+  constexpr int WARPS_K = 8;
+  constexpr int K_STEP = 64 * WARPS_K;
+  if (M <= 0 || N <= 0 || K <= 0) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+  if (!is_fp8_v4_aligned(A, W, K) || K > kXregIters * K_STEP || M > 16) {
+    fallback_gemm_w8a16_fp8(A, W, S, C, M, N, K);
+    return;
+  }
+  const int num_tiles = (N + 7) / 8;
+  if (blockIdx.x >= num_tiles) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int k0 = warp * 64;
+  __shared__ float4 s_red[WARPS_K - 1][32];
+  const bool c_align4 = ((N & 1) == 0) && ((reinterpret_cast<uintptr_t>(C) & 3u) == 0u);
+
+  auto ld_w_tile = [&](int tile, uint4 (&wv)[kXregIters]) {
+    const int n_row = tile * 8 + g;
+    const uint8_t* w_row = W + static_cast<int64_t>(n_row) * K + t * 16;
+#pragma unroll
+    for (int it = 0; it < kXregIters; ++it) {
+      const int k = k0 + it * K_STEP;
+      wv[it] = (n_row < N && k < K) ? ld_w_fp8_v4(w_row + k) : make_uint4(0u, 0u, 0u, 0u);
+    }
+  };
+
+  uint4 wv[kXregIters];
+  ld_w_tile(blockIdx.x, wv);
+  pdl_wait();
+
+  u32x8 x0[kXregIters], x1[kXregIters];
+  const B* a_base = A + t * 16;
+#pragma unroll
+  for (int it = 0; it < kXregIters; ++it) {
+    const int k = k0 + it * K_STEP;
+    x0[it] = (g < M && k < K) ? ld_x_v8(a_base + static_cast<int64_t>(g) * K + k) : u32x8{};
+    x1[it] = (g + 8 < M && k < K) ? ld_x_v8(a_base + static_cast<int64_t>(g + 8) * K + k) : u32x8{};
+  }
+
+  for (int tile = blockIdx.x; tile < num_tiles; tile += gridDim.x) {
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int it = 0; it < kXregIters; ++it) {
+      mma_v8_step(acc, x0[it], x1[it], unpack_fp8_v4_to_bf16_v8(wv[it]));
+    }
+    const int next = tile + gridDim.x;
+    if (next < num_tiles) ld_w_tile(next, wv);
+
+    if (warp > 0) s_red[warp - 1][lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    __syncthreads();
+    if (next >= num_tiles) pdl_launch_dependents();
+    if (warp == 0) {
+#pragma unroll
+      for (int w = 0; w < WARPS_K - 1; ++w) {
+        const float4 v = s_red[w][lane];
+        acc[0] += v.x;
+        acc[1] += v.y;
+        acc[2] += v.z;
+        acc[3] += v.w;
+      }
+      const int col0 = tile * 8 + 2 * t;
+      const bool c0_ok = col0 < N, c1_ok = col0 + 1 < N;
+      if (c0_ok) {
+        const float s0 = S[col0];
+        const float s1 = c1_ok ? S[col0 + 1] : 0.0f;
+        auto store = [&](int m, float lo, float hi) {
+          if (m >= M) return;
+          B* dst = C + static_cast<int64_t>(m) * N + col0;
+          if (c1_ok && c_align4) {
+            *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(lo * s0, hi * s1);
+          } else {
+            dst[0] = __float2bfloat16_rn(lo * s0);
+            if (c1_ok) dst[1] = __float2bfloat16_rn(hi * s1);
+          }
+        };
+        store(g, acc[0], acc[1]);
+        store(g + 8, acc[2], acc[3]);
+      }
+    }
+    if (next < num_tiles) __syncthreads();
+  }
+}
+
 template <int M_TILES, bool M_LE_8, int N_TILES, bool PREFETCH = true>
 __device__ __forceinline__ void run_w8a16_fp8_mma_pdl(
     const B* __restrict__ A,
@@ -1572,6 +1677,12 @@ extern "C" __global__ __launch_bounds__(256, 4) void kern_dspark_lm_head_fp8_m16
     const B* __restrict__ A, const uint8_t* __restrict__ W, const float* __restrict__ S,
     B* __restrict__ C, int M, int N, int K) {
   ds_gemm::run_w8a16_fp8_mma_pdl<1, false, 1, true>(A, W, S, C, M, N, K);
+}
+// lm_head only (K = 2304): A held in registers across N tiles.
+extern "C" __global__ __launch_bounds__(256, 2) void kern_dspark_lm_head_fp8_m16x_sm120(
+    const B* __restrict__ A, const uint8_t* __restrict__ W, const float* __restrict__ S,
+    B* __restrict__ C, int M, int N, int K) {
+  ds_gemm::run_w8a16_fp8_xreg_pdl(A, W, S, C, M, N, K);
 }
 extern "C" __global__ __launch_bounds__(256, 2) void kern_dspark_lm_head_fp8_m32_sm120(
     const B* __restrict__ A, const uint8_t* __restrict__ W, const float* __restrict__ S,

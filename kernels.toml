@@ -130,7 +130,7 @@ flags = "fmha_sm103"
 includes = ["fmha_sm103"]
 
 [kernels."bf16_gemv_sm120"]
-sha256 = "bde1cd1d0799d31487202519d34041474dcace8cee4e228c0f524b50925108ae"
+sha256 = "4f77b9e2c5be8a5b12df0e599fcb24cf0e40c13fdf6d21a2f1395b8cfb8a7fb8"
 milestone = "M3"
 source = "source/bf16_gemv_sm120.cu"
 flags = "plain"
@@ -145,7 +145,7 @@ flags = "plain"
 includes = []
 
 [kernels."spec_state_commit"]
-sha256 = "cc1fcc4440e5a676b52451ed54ff013cf89a3aae518bf1477bd8f1cd1abc6224"
+sha256 = "b16f638004c98c842756a036101e8d4ef915f9ff6e3c39386e05201b3602951a"
 milestone = "M4"
 source = "source/spec_state_commit.cu"
 flags = "plain"

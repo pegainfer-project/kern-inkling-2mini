@@ -236,6 +236,7 @@ def build_manifest(
         max_tokens=max_tokens,
         context=context,
         tc_bulk_keys=tc_bulk_keys,
+        sms=sms,
     )
 
     layout = dspark_manifest.DsparkTargetLayout(
@@ -374,7 +375,7 @@ def build_manifest(
                 calls.append(
                     {
                         "label": f"v{v}.qrgskv_proj",
-                        "op": "m3_gemm_bf16",
+                        "op": "m3_gemm_bf16_wide",
                         "args": [x_q, _b(w_qrgs_name), _b("attn.qrgskv"), {"var": t_var}, _i32(8600), _i32(H)],
                     }
                 )
@@ -391,7 +392,7 @@ def build_manifest(
                     [
                         {
                             "label": f"v{v}.qrgs_proj",
-                            "op": "m3_gemm_bf16",
+                            "op": "m3_gemm_bf16_wide",
                             "args": [x_q, _b(w_qrgs_name, 0), _b("attn.qrgskv"), {"var": t_var}, _i32(6552), _i32(H)],
                         },
                         {

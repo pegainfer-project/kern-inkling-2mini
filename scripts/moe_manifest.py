@@ -631,8 +631,17 @@ def register_ops(
         if max_tokens > 8:
             t8_launch["when"] = {"var": token_axis, "max": 8}
         rf_launches.append(t8_launch)
-
         if max_tokens >= 9:
+            rf_launches.append(
+                {
+                    **t8_launch,
+                    "entry": "moe_router_topk_meta_t16",
+                    "block": [512, 1, 1],
+                    "when": {"var": token_axis, "min": 9, **({"max": 16} if max_tokens > 16 else {})},
+                }
+            )
+
+        if max_tokens >= 17:
             meta_params_rf = [
                 "in buffer<i32>",
                 "in buffer<f32>",
@@ -645,7 +654,7 @@ def register_ops(
                 "i32",
             ]
             topk_params_rf = ["in buffer<f32>", "in buffer<f32>", "out buffer<i32>", "out buffer<f32>", "i32"]
-            topk_1w_when: dict[str, Any] = {"var": token_axis, "min": 9}
+            topk_1w_when: dict[str, Any] = {"var": token_axis, "min": 17}
             if max_tokens > 128:
                 topk_1w_when["max"] = 128
             rf_launches.append(
@@ -673,7 +682,7 @@ def register_ops(
                         "args": [p(3), p(2), p(4), p(5), p(12)],
                     }
                 )
-            t32_when_rf: dict[str, Any] = {"var": token_axis, "min": 9}
+            t32_when_rf: dict[str, Any] = {"var": token_axis, "min": 17}
             if max_tokens > 32:
                 t32_when_rf["max"] = 32
             rf_launches.append(

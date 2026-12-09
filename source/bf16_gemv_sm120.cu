@@ -277,6 +277,256 @@ __device__ __forceinline__ void run_v8_mma_pdl(
 }
 
 // ---------------------------------------------------------------------------
+// Latency-bound small-M variant (M <= 16, K <= kDeepIters * 512): every W chunk of the warp's K slice is
+// issued before `griddepcontrol.wait`, so the whole weight tile is in flight while the previous kernel drains;
+// X is double-buffered one K step ahead. Same tiling / reduction / epilogue as run_v8_mma_pdl<1, ...>.
+// ---------------------------------------------------------------------------
+constexpr int kDeepIters = 6;
+
+template <bool M_LE_8>
+__device__ __forceinline__ void run_v8_mma_deep_pdl(
+    const bf16* __restrict__ A,
+    const bf16* __restrict__ W,
+    bf16* __restrict__ C,
+    int M, int N, int K) {
+  constexpr int WARPS_K = 8;
+  constexpr int K_STEP = 64 * WARPS_K;
+  if (K > kDeepIters * K_STEP) {
+    run_v8_mma_pdl<1, M_LE_8, 1>(A, W, C, M, N, K);
+    return;
+  }
+  if (M <= 0 || N <= 0 || K <= 0) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+  if (!is_v8_aligned(A, W, K) || M > (M_LE_8 ? 8 : 16)) {
+    fallback_gemm_bf16(A, W, C, M, N, K);
+    return;
+  }
+
+  const int bn = (N >= 1024 || N < 128) ? 8 : 4;
+  const int num_tiles = (N + bn - 1) / bn;
+  if (blockIdx.x >= num_tiles) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  __shared__ float4 s_red[WARPS_K - 1][32];
+  const int k0 = warp * 64;
+  const bf16* a_base = A + t * 16;
+  const bf16* x0_row = a_base + static_cast<int64_t>(g) * K;
+  const bf16* x1_row = a_base + static_cast<int64_t>(g + 8) * K;
+  const bool x0_ok = g < M;
+  const bool x1_ok = !M_LE_8 && (g + 8 < M);
+
+  auto ld_x = [&](int it, u32x8& x0, u32x8& x1) {
+    const int k = k0 + it * K_STEP;
+    x0 = (x0_ok && k < K) ? ld_x_v8(x0_row + k) : u32x8{};
+    x1 = (x1_ok && k < K) ? ld_x_v8(x1_row + k) : u32x8{};
+  };
+
+  for (int tile = blockIdx.x; tile < num_tiles; tile += gridDim.x) {
+    const int n_base = tile * bn;
+    const int n_row = n_base + g;
+    const bool w_ok = (g < bn) && (n_row < N);
+    const bf16* w_base = W + static_cast<int64_t>(n_row) * K + t * 16;
+
+    u32x8 wv[kDeepIters];
+#pragma unroll
+    for (int it = 0; it < kDeepIters; ++it) {
+      const int k = k0 + it * K_STEP;
+      wv[it] = (w_ok && k < K) ? ld_w_v8(w_base + k) : u32x8{};
+    }
+
+    if (tile == blockIdx.x) {
+      pdl_wait();
+    }
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    u32x8 xc0, xc1;
+    ld_x(0, xc0, xc1);
+#pragma unroll
+    for (int it = 0; it < kDeepIters; ++it) {
+      if (k0 + it * K_STEP >= K) break;
+      u32x8 xn0, xn1;
+      if (it + 1 < kDeepIters) ld_x(it + 1, xn0, xn1);
+      mma_v8_step(acc, xc0, xc1, wv[it]);
+      xc0 = xn0;
+      xc1 = xn1;
+    }
+
+    if (warp > 0) {
+      s_red[warp - 1][lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    }
+    __syncthreads();
+
+    if (tile + gridDim.x >= num_tiles) {
+      pdl_launch_dependents();
+    }
+
+    if (warp == 0) {
+      const int col0 = n_base + 2 * t;
+      const int col1 = col0 + 1;
+      const bool c0_ok = (2 * t < bn) && (col0 < N);
+      const bool c1_ok = (2 * t + 1 < bn) && (col1 < N);
+      const bool c_align4 = ((N & 1) == 0) && ((reinterpret_cast<uintptr_t>(C) & 3u) == 0u);
+      if (c0_ok) {
+#pragma unroll
+        for (int w = 0; w < WARPS_K - 1; ++w) {
+          const float4 v = s_red[w][lane];
+          acc[0] += v.x;
+          acc[1] += v.y;
+          acc[2] += v.z;
+          acc[3] += v.w;
+        }
+        auto store = [&](int m, float lo, float hi) {
+          if (m >= M) return;
+          if (c1_ok && c_align4) {
+            *reinterpret_cast<__nv_bfloat162*>(C + static_cast<int64_t>(m) * N + col0) = __floats2bfloat162_rn(lo, hi);
+          } else {
+            C[static_cast<int64_t>(m) * N + col0] = __float2bfloat16_rn(lo);
+            if (c1_ok) C[static_cast<int64_t>(m) * N + col1] = __float2bfloat16_rn(hi);
+          }
+        };
+        store(g, acc[0], acc[1]);
+        if constexpr (!M_LE_8) store(g + 8, acc[2], acc[3]);
+      }
+    }
+    if (tile + gridDim.x < num_tiles) {
+      __syncthreads();
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Wide-N variant for 9 <= M <= 16 and large N (q/r/gate/sink/k/v fused projections, N = 6552 / 8600):
+// 16 W rows per CTA (two n8 MMA tiles share each X fragment), halving the L2 -> SM X traffic that bounds
+// the 8-row-tile kernel once X has 16 rows. W is prefetched one K step ahead, X one step ahead.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ void run_v8_mma_wide_pdl(
+    const bf16* __restrict__ A,
+    const bf16* __restrict__ W,
+    bf16* __restrict__ C,
+    int M, int N, int K) {
+  constexpr int WARPS_K = 8;
+  constexpr int K_STEP = 64 * WARPS_K;
+  constexpr int BN = 16;
+  if (M <= 0 || N <= 0 || K <= 0) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+  if (!is_v8_aligned(A, W, K) || M > 16) {
+    fallback_gemm_bf16(A, W, C, M, N, K);
+    return;
+  }
+  const int num_tiles = (N + BN - 1) / BN;
+  if (blockIdx.x >= num_tiles) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  __shared__ float4 s_red[WARPS_K - 1][2][32];
+  const int k0 = warp * 64;
+  const bf16* x0_row = A + t * 16 + static_cast<int64_t>(g) * K;
+  const bf16* x1_row = A + t * 16 + static_cast<int64_t>(g + 8) * K;
+  const bool x0_ok = g < M;
+  const bool x1_ok = g + 8 < M;
+
+  for (int tile = blockIdx.x; tile < num_tiles; tile += gridDim.x) {
+    const int n_base = tile * BN;
+    const bool w0_ok = n_base + g < N, w1_ok = n_base + 8 + g < N;
+    const bf16* w0_base = W + static_cast<int64_t>(n_base + g) * K + t * 16;
+    const bf16* w1_base = w0_base + static_cast<int64_t>(8) * K;
+    auto ld_w = [&](int k, u32x8 (&wv)[2]) {
+      wv[0] = (w0_ok && k < K) ? ld_w_v8(w0_base + k) : u32x8{};
+      wv[1] = (w1_ok && k < K) ? ld_w_v8(w1_base + k) : u32x8{};
+    };
+    auto ld_x = [&](int k, u32x8& x0, u32x8& x1) {
+      x0 = (x0_ok && k < K) ? ld_x_v8(x0_row + k) : u32x8{};
+      x1 = (x1_ok && k < K) ? ld_x_v8(x1_row + k) : u32x8{};
+    };
+
+    u32x8 w_cur[2];
+    ld_w(k0, w_cur);
+    if (tile == blockIdx.x) {
+      pdl_wait();
+    }
+    u32x8 x0c, x1c;
+    ld_x(k0, x0c, x1c);
+
+    float acc[2][4] = {};
+    for (int k = k0; k < K; k += K_STEP) {
+      u32x8 w_nxt[2], x0n, x1n;
+      ld_w(k + K_STEP, w_nxt);
+      ld_x(k + K_STEP, x0n, x1n);
+      mma_v8_step(acc[0], x0c, x1c, w_cur[0]);
+      mma_v8_step(acc[1], x0c, x1c, w_cur[1]);
+      w_cur[0] = w_nxt[0];
+      w_cur[1] = w_nxt[1];
+      x0c = x0n;
+      x1c = x1n;
+    }
+
+    if (warp > 0) {
+#pragma unroll
+      for (int j = 0; j < 2; ++j) s_red[warp - 1][j][lane] = make_float4(acc[j][0], acc[j][1], acc[j][2], acc[j][3]);
+    }
+    __syncthreads();
+
+    if (tile + gridDim.x >= num_tiles) {
+      pdl_launch_dependents();
+    }
+
+    if (warp == 0) {
+      const bool c_align4 = ((N & 1) == 0) && ((reinterpret_cast<uintptr_t>(C) & 3u) == 0u);
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+#pragma unroll
+        for (int w = 0; w < WARPS_K - 1; ++w) {
+          const float4 v = s_red[w][j][lane];
+          acc[j][0] += v.x;
+          acc[j][1] += v.y;
+          acc[j][2] += v.z;
+          acc[j][3] += v.w;
+        }
+        const int col0 = n_base + j * 8 + 2 * t;
+        const bool c0_ok = col0 < N, c1_ok = col0 + 1 < N;
+        auto store = [&](int m, float lo, float hi) {
+          if (m >= M || !c0_ok) return;
+          if (c1_ok && c_align4) {
+            *reinterpret_cast<__nv_bfloat162*>(C + static_cast<int64_t>(m) * N + col0) = __floats2bfloat162_rn(lo, hi);
+          } else {
+            C[static_cast<int64_t>(m) * N + col0] = __float2bfloat16_rn(lo);
+            if (c1_ok) C[static_cast<int64_t>(m) * N + col0 + 1] = __float2bfloat16_rn(hi);
+          }
+        };
+        store(g, acc[j][0], acc[j][1]);
+        store(g + 8, acc[j][2], acc[j][3]);
+      }
+    }
+    if (tile + gridDim.x < num_tiles) {
+      __syncthreads();
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // M = 1 specialized 256-bit BF16 GEMV with PDL (decode-g1-r1 / prefill-c1).
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ void run_v8_gemv_m1_pdl(
@@ -448,12 +698,20 @@ extern "C" __global__ __launch_bounds__(256, 4) void kern_bf16_gemm_m8_sm120(
   run_v8_mma_pdl<1, true, 1>(A, W, C, M, N, K);
 }
 
-extern "C" __global__ __launch_bounds__(256, 3) void kern_bf16_gemm_m16_sm120(
+extern "C" __global__ __launch_bounds__(256, 2) void kern_bf16_gemm_m16_sm120(
     const __nv_bfloat16* __restrict__ A,
     const __nv_bfloat16* __restrict__ W,
     __nv_bfloat16* __restrict__ C,
     int M, int N, int K) {
-  run_v8_mma_pdl<1, false, 1>(A, W, C, M, N, K);
+  run_v8_mma_deep_pdl<false>(A, W, C, M, N, K);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void kern_bf16_gemm_m16w_sm120(
+    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* __restrict__ W,
+    __nv_bfloat16* __restrict__ C,
+    int M, int N, int K) {
+  run_v8_mma_wide_pdl(A, W, C, M, N, K);
 }
 
 extern "C" __global__ __launch_bounds__(256, 3) void kern_bf16_gemm_m32_sm120(
@@ -492,7 +750,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void kern_bf16_gemm_pair_m8_sm12
   run_v8_mma_pdl<1, true, 1>(s1 ? A1 : A0, s1 ? W1 : W0, s1 ? C1 : C0, M, N, K);
 }
 
-extern "C" __global__ __launch_bounds__(256, 3) void kern_bf16_gemm_pair_m16_sm120(
+extern "C" __global__ __launch_bounds__(256, 2) void kern_bf16_gemm_pair_m16_sm120(
     const __nv_bfloat16* __restrict__ A0,
     const __nv_bfloat16* __restrict__ W0,
     __nv_bfloat16* __restrict__ C0,
@@ -501,7 +759,7 @@ extern "C" __global__ __launch_bounds__(256, 3) void kern_bf16_gemm_pair_m16_sm1
     __nv_bfloat16* __restrict__ C1,
     int M, int N, int K) {
   const bool s1 = (blockIdx.y != 0);
-  run_v8_mma_pdl<1, false, 1>(s1 ? A1 : A0, s1 ? W1 : W0, s1 ? C1 : C0, M, N, K);
+  run_v8_mma_deep_pdl<false>(s1 ? A1 : A0, s1 ? W1 : W0, s1 ? C1 : C0, M, N, K);
 }
 
 extern "C" __global__ __launch_bounds__(256, 3) void kern_bf16_gemm_pair_m32_sm120(
