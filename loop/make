@@ -20,7 +20,7 @@ done
 out=$(realpath -m "${out_arg:-$TREE/out/inkling-2-mini}")
 cd "$TREE"
 
-"$PY" "$LOOP/build_changed.py" --tree "$TREE" --main "$MAIN" --py "$PY" --nvcc "$NVCC" $build_all
+"$PY" "$TREE/loop/build_changed.py" --tree "$TREE" --main "$MAIN" --py "$PY" --nvcc "$NVCC" $build_all
 arch_dir=$("$PY" -c "import sys; sys.path.insert(0, 'scripts'); from arch import ARCH_DIR; print(ARCH_DIR)")
 "$PY" scripts/gen.py --checkpoint "$WEIGHTS" --kernels "$TREE/build/$arch_dir" --kv-scales "$KV_SCALES" --out "$out"
 "$KERN" verify "$out/model.json" > "$out/verify.log" 2>&1 || { cat "$out/verify.log"; exit 1; }

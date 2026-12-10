@@ -59,23 +59,20 @@ Measured with NVIDIA AIPerf (`chunk=2048`, `max_seqs=8`, DSpark `k=7`, CUDA Grap
 ```sh
 export KERN_WEIGHTS=/path/to/Inkling-2-Mini
 export KERN_BIN=/path/to/kern
+export KERN="$KERN_BIN"   # loop/ scripts call $KERN
 
 # 1. Inspect checkpoint (CPU-only)
 uv run python scripts/inspect_checkpoint.py --checkpoint "$KERN_WEIGHTS" --strict
 
-# 2. AOT-compile CUDA & Triton kernels (CPU-only) for the target in kernels.toml [toolchain].arch,
-#    or pick one: export INKLING_ARCH=sm_120a (RTX PRO Blackwell) / sm_103a (GB300)
-uv run python scripts/build.py --update
-uv run python scripts/build_dsl.py
+# 2. AOT-compile CUDA, Triton & DSpark kernels and probe the CUTLASS MoE ABI (CPU-only), then generate the
+#    bundle and statically verify it. The target is kernels.toml [toolchain].arch, or pick one:
+#    export INKLING_ARCH=sm_120a (RTX PRO Blackwell) / sm_103a (GB300)
+loop/make out/inkling-2-mini --all
 
-# 3. Generate bundle & static verify
-uv run python scripts/gen.py --checkpoint "$KERN_WEIGHTS" --out out/inkling-2-mini
-"$KERN_BIN" verify out/inkling-2-mini/model.json
-
-# 4. Run unit tests (GPU)
+# 3. Run unit tests (GPU)
 KERN_RUN_GPU=1 uv run python -m unittest discover -s tests/unit -v
 
-# 5. Serve (1M context, FP8 KV, DSpark k=7, max_seqs=8)
+# 4. Serve (1M context, FP8 KV, DSpark k=7, max_seqs=8)
 "$KERN_BIN" server --config out/inkling-2-mini/kern.toml inkling_2_mini \
   --port 8000 --chunk 2048 --max-seqs 8 --seq-slots 32
 ```
