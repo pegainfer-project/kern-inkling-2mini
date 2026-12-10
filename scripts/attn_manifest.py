@@ -16,7 +16,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from arch import ARCH_DIR  # noqa: E402
+from arch import SM103, SMS  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Unified Architectural State & Geometry Constants
@@ -81,7 +81,9 @@ def full_verify_splits(sms: int, ctas_per_sm: int) -> int:
 # SM103 full-attention prefill bulk (tokens >= TC_BULK_MIN_TOKENS): gather paged FP8 KV into dense bf16 Kd / Vd,
 # tcgen05 FMHA over TC_BULK_SPLITS key splits, combine. Kd / Vd hold tc_bulk_keys + TC_BULK_SPLITS * 128 rows;
 # chunks with more bulk keys than that skip the three stages and run kern_rel_full_bulk_m128_s3_over_sm103.
-TC_BULK = ARCH_DIR == "sm_103"
+TC_BULK = SM103
+# Paired BF16 GEMM rows 2..16: GB300 384-thread tiles, SM120 the 256-thread originals.
+PAIR_ARCH, PAIR_BLOCK = ("sm103", 384) if SM103 else ("sm120", 256)
 TC_BULK_MODULES = ("bulk_attn_sm103", "rel_attn_full_sm103") if TC_BULK else ()
 TC_VERIFY_FULL_Q16_SMEM = 95744
 TC_BULK_SPLITS = 3
@@ -447,7 +449,7 @@ def register_ops(
     context: int = DEFAULT_CONTEXT,
     tc_bulk_keys: int = TC_BULK_KEYS,
     block_size: int = SPEC_BLOCK,
-    sms: int = 110,
+    sms: int = SMS,
 ) -> None:
     """Register all M3 sconv, attn_prologue, SWA commit, and rel_attention ops; round (verify / spec commit)
     launches use the `block_size` builds."""
@@ -502,7 +504,7 @@ def register_ops(
             },
         },
     )
-    # Wave-matched GB300 1-wave BF16 attention projections for round/decode (M<=16).
+    # Wave-matched GB300 1-wave BF16 attention projections for round/decode (M<=16); SM120 keeps m3_gemm_bf16.
     def _replace_launches(base_launches: list[dict[str, Any]], overrides: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
         return [{**l, **overrides[l["entry"]]} if l.get("entry") in overrides else l for l in base_launches]
 
@@ -536,7 +538,7 @@ def register_ops(
                             "grid": [538, 1, 1],
                             "block": [192, 1, 1],
                         },
-                    },
+                    } if SM103 else {},
                 )
             },
         },
@@ -559,7 +561,7 @@ def register_ops(
                             "grid": [410, 1, 1],
                             "block": [288, 1, 1],
                         },
-                    },
+                    } if SM103 else {},
                 )
             },
         },
@@ -582,7 +584,7 @@ def register_ops(
                             "grid": [288, 1, 1],
                             "block": [512, 1, 1],
                         },
-                    },
+                    } if SM103 else {},
                 )
             },
         },
@@ -618,17 +620,17 @@ def register_ops(
                     },
                     {
                         "module": "bf16_gemv_sm120",
-                        "entry": "kern_bf16_gemm_pair_m8_sm103",
+                        "entry": f"kern_bf16_gemm_pair_m8_{PAIR_ARCH}",
                         "grid": [128, 2, 1],
-                        "block": [384, 1, 1],
+                        "block": [PAIR_BLOCK, 1, 1],
                         "pdl": True,
                         "when": {"var": "tokens", "min": 2, "max": 8},
                     },
                     {
                         "module": "bf16_gemv_sm120",
-                        "entry": "kern_bf16_gemm_pair_m16_sm103",
+                        "entry": f"kern_bf16_gemm_pair_m16_{PAIR_ARCH}",
                         "grid": [128, 2, 1],
-                        "block": [384, 1, 1],
+                        "block": [PAIR_BLOCK, 1, 1],
                         "pdl": True,
                         "when": {"var": "tokens", "min": 9, "max": 16},
                     },

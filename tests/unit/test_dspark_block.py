@@ -2,7 +2,7 @@
 """DSpark round block size: the `_b10` kernel builds (anchor + 9 drafts, 10 verify rows per sequence) against torch
 references, with the 8-row builds run through the same references as a control.
 
-Kernels are launched straight from the cubins in build/sm_103 through the CUDA driver API (no kern runtime):
+Kernels are launched straight from the cubins in build/<arch> (scripts/arch.py) through the CUDA driver API (no kern runtime):
   KERN_RUN_GPU=1 python -m unittest tests/unit/test_dspark_block.py
 CPU part (manifest wiring, no GPU):
   python -m unittest tests/unit/test_dspark_block.py
@@ -20,7 +20,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
-from arch import BUILD_DIR  # noqa: E402
+from arch import BUILD_DIR, SHARED_MEM, SMS  # noqa: E402
 
 import attn_manifest as am  # noqa: E402
 import dspark_manifest as dm  # noqa: E402
@@ -116,7 +116,7 @@ class TestBlockManifest(unittest.TestCase):
         import gen
 
         m = gen.build_manifest(
-            BUILD_DIR, gen._load_kv_scales(None), max_seqs=max_seqs, sms=152, shared_mem=232448, block_size=block
+            BUILD_DIR, gen._load_kv_scales(None), max_seqs=max_seqs, sms=SMS, shared_mem=SHARED_MEM, block_size=block
         )
         return m
 

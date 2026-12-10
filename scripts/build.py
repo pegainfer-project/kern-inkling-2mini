@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build SM120 CUDA cubins declared in kernels.toml with non-destructive metadata merging."""
+"""Build the CUDA cubins kernels.toml declares for the target arch (scripts/arch.py), merging metadata non-destructively."""
 
 import argparse
 import hashlib
@@ -11,6 +11,8 @@ import subprocess
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+from arch import ARCH, BUILD_DIR, builds_here, pin_sha, pinned_sha
 
 ROOT = Path(__file__).resolve().parents[1]
 TOML = ROOT / "kernels.toml"
@@ -65,15 +67,6 @@ def extract_cubin_metadata(cubin_path: Path, cuobjdump_bin: str) -> dict:
     return functions
 
 
-def pin_sha256(text: str, name: str, sha: str) -> str:
-    head = f'[kernels."{name}"]\n'
-    i = text.index(head)
-    j = text.find("\n[", i + len(head))
-    j = len(text) if j < 0 else j + 1
-    block = re.sub(r'sha256 = "[0-9a-f]*"\n', "", text[i:j])
-    return text[:i] + block.replace(head, f'{head}sha256 = "{sha}"\n') + text[j:]
-
-
 def check_flashinfer(cfg: dict) -> str:
     fi_cfg = cfg.get("upstreams", {}).get("flashinfer")
     if not fi_cfg:
@@ -113,9 +106,8 @@ def _sync_module_report(report_path: Path, name: str, cubin_sha: str, src_sha: s
 
 def build(args) -> None:
     cfg = tomllib.loads(TOML.read_text())
-    arch = cfg["toolchain"]["arch"]
-    arch_dir = arch.rstrip("a")  # sm_120a -> build/sm_120
-    out = ROOT / "build" / arch_dir
+    arch = ARCH
+    out = BUILD_DIR
     out.mkdir(parents=True, exist_ok=True)
 
     selected = []
@@ -125,6 +117,8 @@ def build(args) -> None:
         if args.milestone and k.get("milestone") != args.milestone:
             continue
         if args.prebuilt_only and "prebuilt" not in k:
+            continue
+        if not builds_here(k):
             continue
         selected.append((name, k))
 
@@ -136,7 +130,7 @@ def build(args) -> None:
         bad = []
         for name, k in selected:
             target = out / f"{name}.cubin"
-            expected_sha = k.get("sha256")
+            expected_sha = pinned_sha(k)
             if not target.exists():
                 print(f"{name}: missing ({target})", flush=True)
                 bad.append(name)
@@ -228,12 +222,12 @@ def build(args) -> None:
     toml_text = TOML.read_text()
     bad = []
     for name, k, sha, _, _, _ in results:
-        expected_sha = k.get("sha256")
+        expected_sha = pinned_sha(k)
         if expected_sha and sha == expected_sha:
             print(f"{name}: {sha} (matches kernels.toml)", flush=True)
         elif args.update:
             print(f"{name}: {sha} (pinned in kernels.toml)", flush=True)
-            toml_text = pin_sha256(toml_text, name, sha)
+            toml_text = pin_sha(toml_text, name, sha)
         elif expected_sha or args.verify_sha:
             print(f"{name}: {sha} (differs from kernels.toml: {expected_sha})", flush=True)
             bad.append(name)
@@ -241,7 +235,7 @@ def build(args) -> None:
     if args.update:
         TOML.write_text(toml_text)
 
-    # Non-destructive merge into build/sm_120/build.json and module-group reports
+    # Non-destructive merge into build/<arch>/build.json and module-group reports
     build_json_path = out / "build.json"
     if build_json_path.exists():
         existing = json.loads(build_json_path.read_text())

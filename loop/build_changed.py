@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Incremental SM120 AOT builder for loop/make (CPU-only, worktree-safe)."""
+"""Incremental AOT builder for loop/make, for the target arch of scripts/arch.py (CPU-only, worktree-safe)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import sys
 import tomllib
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from arch import ARCH_DIR  # noqa: E402
+from arch import ARCH, ARCH_DIR, builds_here, pin_sha  # noqa: E402
 
 
 def file_sha256(path: Path) -> str:
@@ -43,7 +43,7 @@ def ensure_worktree_deps(tree: Path, main: Path) -> None:
             shutil.rmtree(fi)
         os.symlink(main_fi, fi)
 
-    # Seed build/sm_120 from MAIN if missing in this worktree.
+    # Seed build/<arch> from MAIN if missing in this worktree.
     build_dir = tree / "build" / ARCH_DIR
     main_build = main / "build" / ARCH_DIR
     if not (build_dir / "build.json").exists() and main_build.exists():
@@ -130,17 +130,9 @@ def sync_kernels_toml_shas(tree: Path, names: list[str]) -> None:
         head = f'[kernels."{name}"]\n'
         if not cubin.exists() or head not in text:
             continue
-        sha = file_sha256(cubin)
-        i = text.index(head)
-        j = text.find("\n[", i + len(head))
-        j = len(text) if j < 0 else j + 1
-        block = text[i:j]
-        new_block = re.sub(r'sha256 = "[0-9a-f]*"\n', "", block).replace(
-            head, f'{head}sha256 = "{sha}"\n', 1
-        )
-        if new_block != block:
-            text = text[:i] + new_block + text[j:]
-            changed = True
+        pinned = pin_sha(text, name, file_sha256(cubin))
+        changed |= pinned != text
+        text = pinned
     if changed:
         toml_path.write_text(text)
 
@@ -162,7 +154,7 @@ def main() -> None:
     out = tree / "build" / ARCH_DIR
     out.mkdir(parents=True, exist_ok=True)
     toml_cfg = tomllib.loads((tree / "kernels.toml").read_text())
-    kernels_cfg = toml_cfg.get("kernels", {})
+    kernels_cfg = {n: k for n, k in toml_cfg.get("kernels", {}).items() if builds_here(k)}
 
     # 1. Detect changed M4 (DSpark/Spec) sources -> scripts/dspark_manifest.py --build
     m4_cuda_names = [n for n, k in kernels_cfg.items() if k.get("milestone") == "M4"]
@@ -218,7 +210,7 @@ def main() -> None:
                 "flags": toml_cfg["flags"].get(k.get("flags", ""), []),
                 "includes": [toml_cfg["includes"][s] for s in k.get("includes", [])],
                 "defines": k.get("defines", {}),
-                "arch": toml_cfg["toolchain"]["arch"],
+                "arch": ARCH,
             },
             sort_keys=True,
         )
@@ -241,12 +233,12 @@ def main() -> None:
                     "flags": toml_cfg["flags"].get(k.get("flags", ""), []),
                     "includes": [toml_cfg["includes"][s] for s in k.get("includes", [])],
                     "defines": k.get("defines", {}),
-                    "arch": toml_cfg["toolchain"]["arch"],
+                    "arch": ARCH,
                 },
                 sort_keys=True,
             )
             (out / f".{name}.cfgsha").write_text(hashlib.sha256(sig_str.encode()).hexdigest() + "\n")
-            if name in ("moe_nvfp4_sm100", "moe_mxfp8_sm100"):
+            if name.startswith(("moe_nvfp4_", "moe_mxfp8_")):
                 refresh_moe_cutlass_probe(tree, name, k, toml_cfg, args.nvcc)
 
     # 3. Detect changed M3 Triton DSL (source/rel_attention.py, scripts/attn_build.py)

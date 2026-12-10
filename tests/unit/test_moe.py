@@ -22,6 +22,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -40,7 +41,7 @@ for _cu_lib in (
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-from arch import ARCH, BUILD_DIR  # noqa: E402
+from arch import ARCH, BUILD_DIR, SHARED_MEM, SM103  # noqa: E402
 sys.path.insert(0, str(ROOT / "scripts"))
 import moe_manifest as mm
 
@@ -50,6 +51,7 @@ KERN_PY_ROOT = Path(os.environ.get("KERN_PY_ROOT", _WORKSPACE / "kern/crates/ker
 KERN_LIB_SO = Path(os.environ.get("KERN_LIB_SO", _WORKSPACE / "kern/target/release/lib_kern.so"))
 KERNELS_DIR = BUILD_DIR
 WEIGHTS_DIR = Path(os.environ.get("KERN_WEIGHTS", _WORKSPACE / "weights/Inkling-2-Mini"))
+CUOBJDUMP = Path(os.environ.get("CUOBJDUMP", shutil.which("cuobjdump") or "/usr/local/cuda/bin/cuobjdump"))
 
 
 def _load_kern():
@@ -272,13 +274,21 @@ class TestMoeCPU(unittest.TestCase):
             self.assertEqual(m["sha256"], hashlib.sha256(cubin.read_bytes()).hexdigest())
             self.assertEqual(m["architecture"], ARCH)
             self.assertEqual(m["sha256"], meta["modules"][mod]["sha256"])
+            if not SM103 and CUOBJDUMP.exists():
+                sass = subprocess.check_output([str(CUOBJDUMP), "-sass", str(cubin)], text=True)
+                self.assertNotIn("tcgen05", sass.lower(), f"{mod}.cubin contains tcgen05, which SM120 lacks")
 
-        for mod in ("moe_nvfp4_sm100", "moe_mxfp8_sm100"):
+        for mod in (mm.NVFP4_MODULE, mm.MXFP8_MODULE):
             variants = meta["modules"][mod]["gemm_variants"]
-            self.assertEqual(sorted(variants), ["n128", "n256", "n64"])
-            for v in variants.values():
-                self.assertLessEqual(v["shared_mem"], 232448)
-                self.assertEqual(len(v["abi"]["tma_call_offsets"]), len(v["abi"]["tma_calls"]))
+            if SM103:
+                self.assertEqual(sorted(variants), ["n128", "n256", "n64"])
+                for v in variants.values():
+                    self.assertLessEqual(v["shared_mem"], SHARED_MEM)
+                    self.assertEqual(len(v["abi"]["tma_call_offsets"]), len(v["abi"]["tma_calls"]))
+            else:
+                for vname in ("n32", "n64"):
+                    self.assertLessEqual(variants[vname]["shared_mem"], SHARED_MEM)
+                    self.assertEqual(variants[vname]["abi"]["size"], 2304)
 
     def test_manifest_exports_and_kern_verify(self):
         for fn in ("register_modules", "register_buffers", "register_ops", "emit_derive_calls", "emit_moe_layer_calls"):

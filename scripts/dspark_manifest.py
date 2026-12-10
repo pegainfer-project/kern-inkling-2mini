@@ -15,7 +15,7 @@ import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from arch import ARCH, ARCH_DIR, TRITON_ARCH, TRITON_TARGET  # noqa: E402
+from arch import ARCH, ARCH_DIR, SHARED_MEM, SM103, SMS, TRITON_ARCH, TRITON_TARGET  # noqa: E402
 
 TARGET_LAYER_IDS = (5, 23, 41, 48)
 DSPARK_HIDDEN = 2304
@@ -2751,7 +2751,7 @@ def register_ops(
         ]
         comb_params = ["in buffer<f32>", "in buffer<f32>", "out buffer<bf16>", "i32"]
         launches = []
-        use_tcgen05_paged = (ARCH_DIR == "sm_103") and sms >= 152 and block == 16
+        use_tcgen05_paged = SM103 and sms >= 152 and block == 16
         paged_bands = (
             (
                 (38, {"var": "seqs", "max": 1}),
@@ -3894,7 +3894,7 @@ def build_standalone_test_manifest(
 ) -> dict:
     """Construct a complete self-contained schema v7 manifest exercising `derive`, `prefill`, `decode`, and `round`
     for CPU `kern verify` and protocol validation."""
-    target_limits = sampling_target or {"sms": 110, "shared_mem": 101376}
+    target_limits = sampling_target or {"sms": SMS, "shared_mem": SHARED_MEM}
     layout = DsparkTargetLayout(
         page_size=page_size,
         page_columns=ceil_div(CONTEXT_LIMIT, page_size),

@@ -6,7 +6,7 @@
 
 #pragma once
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (__CUDA_ARCH__ < 1200)
 
 #include <cuda_fp16.h>
 
@@ -583,4 +583,4 @@ __device__ __forceinline__ void dspark_attn_paged_q16_tcgen05_impl(
 
 }  // namespace
 
-#endif  // __CUDA_ARCH__ >= 1000
+#endif  // SM100 family (tcgen05)

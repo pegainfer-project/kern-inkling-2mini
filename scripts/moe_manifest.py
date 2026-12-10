@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""M2 manifest builders for Inkling-2-Mini SM120 NVFP4 & MXFP8 MoE.
+"""M2 manifest builders for Inkling-2-Mini NVFP4 & MXFP8 MoE on SM120 and SM103.
 
 Exports:
   - Architectural constants (HIDDEN_SIZE=2304, INTER_SIZE=1152, NUM_EXPERTS=128, TOP_K=8, ...)
@@ -16,7 +16,7 @@ import json
 import struct
 from pathlib import Path
 from typing import Any
-from arch import ARCH, BUILD_DIR  # noqa: E402
+from arch import ARCH, BUILD_DIR, SM103  # noqa: E402
 
 HIDDEN_SIZE = 2304
 INTER_SIZE = 1152
@@ -34,13 +34,16 @@ NVFP4_GROUP = 16
 MXFP8_GROUP = 32
 DEFAULT_SM_COUNT = 128
 
+GEMM_ARCH = "sm100" if SM103 else "sm120"
+NVFP4_MODULE = f"moe_nvfp4_{GEMM_ARCH}"
+MXFP8_MODULE = f"moe_mxfp8_{GEMM_ARCH}"
 M2_MODULES = (
     "moe_route",
     "moe_swiglu_quant",
     "moe_combine",
-    "moe_nvfp4_sm100",
-    "moe_mxfp8_sm100",
-    "moe_tcgen05_sm103",
+    NVFP4_MODULE,
+    MXFP8_MODULE,
+    *(("moe_tcgen05_sm103",) if SM103 else ()),
 )
 
 _b = lambda name, offset=0: {"buf": name, **({"offset": offset} if offset else {})}
@@ -89,9 +92,9 @@ def register_modules(
     if meta is None:
         meta = load_meta(kernels_dir)
     for name in M2_MODULES:
-        if name == "moe_nvfp4_sm100" and not include_nvfp4:
+        if name == NVFP4_MODULE and not include_nvfp4:
             continue
-        if name == "moe_mxfp8_sm100" and not include_mxfp8:
+        if name == MXFP8_MODULE and not include_mxfp8:
             continue
         cubin = kernels_dir / f"{name}.cubin"
         if not cubin.exists():
@@ -341,12 +344,159 @@ def _tensormap_template(call: dict[str, Any], param: int) -> dict[str, Any]:
     }
 
 
+def _sm120_tensormaps(variant: dict[str, Any], is_nvfp4: bool) -> list[tuple[int, dict[str, Any]]]:
+    """The SM120 CUTLASS grouped GEMM's 5 initial TMA descriptors (A, B, SFA, SFB, D): dims and strides are
+    rewritten on device per expert; format, box, swizzle and L2 promotion stay as here."""
+    off = variant["abi"]["offsets"]
+    tile_m = int(variant.get("tile_m", 128))
+    tile_n = int(variant["tile_n"])
+    maps: list[tuple[int, dict[str, Any]]] = []
+
+    def add_field(at: int, _width: int, *, tensormap: dict[str, Any]) -> None:
+        maps.append((at, tensormap))
+
+    if is_nvfp4:
+        m_sf_tiles = tile_m // 128
+        add_field(
+            off["tma_load_a"],
+            128,
+            tensormap={
+                "param": 1,  # B_weights (>= 150 MB)
+                "dtype": "u4packed",
+                "dims": [128, tile_m],
+                "strides": [64],
+                "box": [128, tile_m],
+                "swizzle": 64,
+                "l2_promotion": 128,
+            },
+        )
+        add_field(
+            off["tma_load_b"],
+            128,
+            tensormap={
+                "param": 1,
+                "dtype": "u4packed",
+                "dims": [128, tile_n],
+                "strides": [64],
+                "box": [128, tile_n],
+                "swizzle": 64,
+                "l2_promotion": 128,
+            },
+        )
+        add_field(
+            off["tma_load_sfa"],
+            128,
+            tensormap={
+                "param": 3,  # SFB_weights (>= 20 MB)
+                "dtype": "u16",
+                "dims": [256, 2, m_sf_tiles, 1],
+                "strides": [512 * m_sf_tiles, 512, 1024 * m_sf_tiles] if m_sf_tiles > 1 else [512, 1024, 1024],
+                "box": [256, 2, m_sf_tiles, 1],
+                "swizzle": 0,
+                "l2_promotion": 128,
+            },
+        )
+        add_field(
+            off["tma_load_sfb"],
+            128,
+            tensormap={
+                "param": 3,
+                "dtype": "u16",
+                "dims": [256, 2, m_sf_tiles, 1],
+                "strides": [512, 1024, 1024 * m_sf_tiles],
+                "box": [256, 2, 1, 1],
+                "swizzle": 0,
+                "l2_promotion": 128,
+            },
+        )
+        add_field(
+            off["tma_store_d"],
+            128,
+            tensormap={
+                "param": 4,  # D_out bf16 (>= 36,864 B at tokens=1)
+                "dtype": "bf16",
+                "dims": [tile_m, tile_n],
+                "strides": [tile_m * 2],
+                "box": [64, 32],
+                "swizzle": 128,
+                "l2_promotion": 128,
+            },
+        )
+    else:
+        add_field(
+            off["tma_load_a"],
+            128,
+            tensormap={
+                "param": 1,
+                "dtype": "u8",
+                "dims": [128, 128],
+                "strides": [128],
+                "box": [128, 128],
+                "swizzle": 128,
+                "l2_promotion": 128,
+            },
+        )
+        add_field(
+            off["tma_load_b"],
+            128,
+            tensormap={
+                "param": 1,
+                "dtype": "u8",
+                "dims": [128, tile_n],
+                "strides": [128],
+                "box": [128, tile_n],
+                "swizzle": 128,
+                "l2_promotion": 128,
+            },
+        )
+        add_field(
+            off["tma_load_sfa"],
+            128,
+            tensormap={
+                "param": 3,
+                "dtype": "u16",
+                "dims": [256, 1, 1, 1],
+                "strides": [512, 512, 512],
+                "box": [256, 1, 1, 1],
+                "swizzle": 0,
+                "l2_promotion": 128,
+            },
+        )
+        add_field(
+            off["tma_load_sfb"],
+            128,
+            tensormap={
+                "param": 3,
+                "dtype": "u16",
+                "dims": [256, 1, 1, 1],
+                "strides": [512, 512, 512],
+                "box": [256, 1, 1, 1],
+                "swizzle": 0,
+                "l2_promotion": 128,
+            },
+        )
+        add_field(
+            off["tma_store_d"],
+            128,
+            tensormap={
+                "param": 4,  # D_out (>= 36,864 B at tokens=1)
+                "dtype": "bf16",
+                "dims": [128, tile_n],
+                "strides": [256],
+                "box": [64, 32],
+                "swizzle": 128,
+                "l2_promotion": 128,
+            },
+        )
+    return maps
+
+
 def _build_gemm_pack(
     variant: dict[str, Any],
     sm_count: int,
     is_nvfp4: bool,
 ) -> dict[str, Any]:
-    """Assemble `kern` Pack dict for the SM100 CUTLASS NVFP4 or MXFP8 ptr-array grouped GEMM."""
+    """Assemble `kern` Pack dict for the CUTLASS NVFP4 or MXFP8 grouped GEMM (SM100 ptr-array or SM120)."""
     abi = variant["abi"]
     off = abi["offsets"]
 
@@ -379,8 +529,13 @@ def _build_gemm_pack(
     add_field(off["hw_info_sm_count"], 4, i32=int(sm_count))
     add_field(off["scheduler_blocks_across_problem"], 8, i64=int(sm_count))
 
-    for at, call, param in zip(abi["tma_call_offsets"], abi["tma_calls"], TMA_CALL_PARAMS):
-        add_field(at, 128, tensormap=_tensormap_template(call, param))
+    tensormaps = (
+        [(at, _tensormap_template(call, param)) for at, call, param in zip(abi["tma_call_offsets"], abi["tma_calls"], TMA_CALL_PARAMS)]
+        if SM103
+        else _sm120_tensormaps(variant, is_nvfp4)
+    )
+    for at, tmap in tensormaps:
+        add_field(at, 128, tensormap=tmap)
 
     static_fields = [
         {"at": at, "u8": val}
@@ -541,7 +696,7 @@ def _register_gemm_op(
             )
         ]
 
-    use_tcgen05 = (k_val in (HIDDEN_SIZE, INTER_SIZE)) and not os.environ.get("MOE_FORCE_VARIANT")
+    use_tcgen05 = SM103 and (k_val in (HIDDEN_SIZE, INTER_SIZE)) and not os.environ.get("MOE_FORCE_VARIANT")
     lowm_cutoff = 32 if use_tcgen05 else 0
 
     launches: list[dict[str, Any]] = []
@@ -622,6 +777,12 @@ def _register_gemm_op(
             entry_launch["when"] = when
         return entry_launch
 
+    if not SM103:
+        ops[op_name] = _sm120_gemm_op(
+            params, scratch, launches, gemm_launch, mod_name, variants, is_nvfp4, max_tokens, sm_count, token_axis
+        )
+        return
+
     # Rows per expert ~= tokens * 8 / 128: custom tcgen05 <=32, CUTLASS n64 33..1024, n128 1025..2048, n256 >2048.
     bands = [("n64", lowm_cutoff + 1 if use_tcgen05 else None, 1024), ("n128", 1025, 2048), ("n256", 2049, None)]
     if os.environ.get("MOE_FORCE_VARIANT"):
@@ -638,6 +799,57 @@ def _register_gemm_op(
     }
 
 
+def _sm120_gemm_op(
+    params: list[str],
+    scratch: dict[str, Any],
+    launches: list[dict[str, Any]],
+    gemm_launch: Any,
+    mod_name: str,
+    variants: dict[str, Any],
+    is_nvfp4: bool,
+    max_tokens: int,
+    sm_count: int,
+    token_axis: str,
+) -> dict[str, Any]:
+    """The SM120 grouped GEMM op: a low-M kernel up to 32 tokens, then prepare + CUTLASS n32/n64/n128 by token band."""
+    lowm_entry = "moe_nvfp4_gemm_lowm" if is_nvfp4 else "moe_mxfp8_gemm_lowm"
+    lowm_launch: dict[str, Any] = {
+        "module": mod_name,
+        "entry": lowm_entry,
+        "params": params,
+        "grid": [sm_count * 4, 1, 1],
+        "block": [128, 1, 1],
+        "pdl": True,
+        "args": [{"param": i} for i in range(len(params))],
+    }
+
+    if max_tokens <= 32:
+        return {"params": params, "impl": {"launches": [lowm_launch]}}
+
+    lowm_launch["when"] = {"var": token_axis, "max": 32}
+    launches[0]["when"] = {"var": token_axis, "min": 33}
+    launches.insert(0, lowm_launch)
+
+    if is_nvfp4 and "n128" in variants:
+        if max_tokens <= 256:
+            launches.append(gemm_launch("n32", {"var": token_axis, "min": 33}))
+        elif max_tokens <= 768:
+            launches.append(gemm_launch("n32", {"var": token_axis, "min": 33, "max": 256}))
+            launches.append(gemm_launch("n64", {"var": token_axis, "min": 257}))
+        else:
+            launches.append(gemm_launch("n32", {"var": token_axis, "min": 33, "max": 256}))
+            launches.append(gemm_launch("n64", {"var": token_axis, "min": 257, "max": 768}))
+            launches.append(gemm_launch("n128", {"var": token_axis, "min": 769}))
+    else:
+        if max_tokens <= 256:
+            launches.append(gemm_launch("n32", {"var": token_axis, "min": 33}))
+        else:
+            launches.append(gemm_launch("n32", {"var": token_axis, "min": 33, "max": 256}))
+            launches.append(gemm_launch("n64", {"var": token_axis, "min": 257}))
+
+    return {"params": params, "impl": {"scratch": scratch, "launches": launches}}
+
+
 def register_ops(
     ops: dict[str, Any],
     modules_or_buffers: dict[str, Any],
@@ -651,7 +863,7 @@ def register_ops(
     include_nvfp4: bool = True,
     include_mxfp8: bool = True,
 ) -> None:
-    """Register all M2 MoE ops (routing, quant, SwiGLU, SM120 NVFP4/MXFP8 GEMMs, combine, derive).
+    """Register all M2 MoE ops (routing, quant, SwiGLU, NVFP4/MXFP8 grouped GEMMs, combine, derive).
 
     Notes for M5 `gen.py` integration:
       - Pass `target_sm={"sms": <sm_count>}` (e.g. `target_sm={"sms": 110}` on RTX PRO 5000
@@ -1101,21 +1313,13 @@ def register_ops(
             32,
         )
 
-    # 6. SM103 custom tcgen05 (T<=32) + SM100 CUTLASS Grouped GEMMs (NVFP4 + MXFP8)
-    if include_nvfp4:
-        _register_gemm_op(
-            ops, "moe_nvfp4_w13", "moe_nvfp4_sm100", mods["moe_nvfp4_sm100"], True, max_tokens, sm_count, token_axis, HIDDEN_SIZE
-        )
-        _register_gemm_op(
-            ops, "moe_nvfp4_w2", "moe_nvfp4_sm100", mods["moe_nvfp4_sm100"], True, max_tokens, sm_count, token_axis, INTER_SIZE
-        )
-    if include_mxfp8:
-        _register_gemm_op(
-            ops, "moe_mxfp8_w13", "moe_mxfp8_sm100", mods["moe_mxfp8_sm100"], False, max_tokens, sm_count, token_axis, HIDDEN_SIZE
-        )
-        _register_gemm_op(
-            ops, "moe_mxfp8_w2", "moe_mxfp8_sm100", mods["moe_mxfp8_sm100"], False, max_tokens, sm_count, token_axis, INTER_SIZE
-        )
+    # 6. Grouped GEMMs (NVFP4 + MXFP8): SM103 custom tcgen05 (T<=32) + SM100 CUTLASS, or SM120 low-M + CUTLASS
+    kinds = [(NVFP4_MODULE, "nvfp4", True)] * include_nvfp4 + [(MXFP8_MODULE, "mxfp8", False)] * include_mxfp8
+    for mod, kind, is_nvfp4 in kinds:
+        for tag, k_val in (("w13", HIDDEN_SIZE), ("w2", INTER_SIZE)):
+            _register_gemm_op(
+                ops, f"moe_{kind}_{tag}", mod, mods[mod], is_nvfp4, max_tokens, sm_count, token_axis, k_val
+            )
 
     # 7. Combine kernels (cached L2 loads for T <= 64, 4-wide streaming prefetch for T >= 65)
     if include_nvfp4 or include_mxfp8:

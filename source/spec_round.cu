@@ -1095,7 +1095,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) kern_dspark_attn_paged_spli
     int64_t kv_v_offset,
     int num_tokens,
     int num_splits) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (__CUDA_ARCH__ < 1200)
   dspark_attn_paged_q16_tcgen05_impl(
       Q, K, V, Cache, BlockTable, Lengths, OPart, LsePart,
       k_scale, v_scale, softmax_scale, stride_q_t, stride_k_t, stride_v_t,

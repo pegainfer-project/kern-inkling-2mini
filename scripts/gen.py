@@ -19,6 +19,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import attn_manifest  # noqa: E402
+from arch import SHARED_MEM, SMS  # noqa: E402
 import dspark_manifest  # noqa: E402
 import loop_manifest  # noqa: E402
 import moe_manifest  # noqa: E402
@@ -135,8 +136,8 @@ def build_manifest(
     page_columns: int = 16385,
     dspark_k_scale: float = 1.0,
     dspark_v_scale: float = 1.0,
-    sms: int = 110,
-    shared_mem: int = 101376,
+    sms: int = SMS,
+    shared_mem: int = SHARED_MEM,
     tc_bulk_keys: int = attn_manifest.TC_BULK_KEYS,
     teacher_k: int = 0,
     block_size: int = dspark_manifest.DSPARK_BLOCK_SIZE,
@@ -940,8 +941,8 @@ def main() -> None:
     ap.add_argument("--page-columns", type=int, default=16385)
     ap.add_argument("--dspark-k-scale", type=float, default=1.0)
     ap.add_argument("--dspark-v-scale", type=float, default=1.0)
-    ap.add_argument("--sms", type=int, default=110)
-    ap.add_argument("--shared-mem", type=int, default=101376)
+    ap.add_argument("--sms", type=int, default=SMS)
+    ap.add_argument("--shared-mem", type=int, default=SHARED_MEM)
     ap.add_argument(
         "--tc-bulk-keys", type=int, default=attn_manifest.TC_BULK_KEYS,
         help="SM103 prefill: bulk keys the dense tcgen05 scratch holds (multiple of 128); chunks beyond it "
