@@ -56,7 +56,7 @@ def visit_schedule() -> list[tuple[int, int, str, int]]:
     return schedule
 
 
-def register_modules(modules: dict, kernels_dir: Path, names: tuple[str, ...] = ("norm_attnres", "loop_controller", "unembed_sample")) -> dict[str, str]:
+def register_modules(modules: dict, kernels_dir: Path, names: tuple[str, ...] = ("norm_attnres", "loop_controller", "loop_ctrl_gemm", "unembed_sample")) -> dict[str, str]:
     """SHA-256 pin M1 CUDA modules in `modules`."""
     pinned: dict[str, str] = {}
     for name in names:
@@ -183,7 +183,7 @@ def register_ops(
 ) -> None:
     """Register M1 operators (norm_attnres, loop_controller, unembed_sample)."""
     _ = (build_meta, max_seqs, max_tokens, target_sm)
-    for mod in ("norm_attnres", "loop_controller", "unembed_sample"):
+    for mod in ("norm_attnres", "loop_controller", "loop_ctrl_gemm", "unembed_sample"):
         if mod not in modules:
             raise KeyError(f"Module `{mod}` must be registered before register_ops()")
 
@@ -673,40 +673,80 @@ def register_ops(
                         "when": {"var": "tokens", "max": 64},
                     },
                     {
+                        "module": "loop_ctrl_gemm",
+                        "entry": "kern_ctrl_s2_3x_m8",
+                        "params": ["in buffer<bf16>"] * 6 + ["out buffer<f32>", "i32"],
+                        "grid": [8, 6, 3],
+                        "block": [128, 1, 1],
+                        "pdl": True,
+                        "args": [ps("cat0"), ps("cat1"), ps("cat2"), pa(5), pa(7), pa(9), ps("h_part"), pa(19)],
+                        "when": {"var": "tokens", "max": 8},
+                    },
+                    {
+                        "module": "loop_ctrl_gemm",
+                        "entry": "kern_ctrl_s3_3x_m8",
+                        "params": ["in buffer<f32>"] + ["in buffer<bf16>"] * 3 + ["out buffer<f32>"] * 3 + ["i32"],
+                        "grid": [48, 3, 1],
+                        "block": [384, 1, 1],
+                        "pdl": True,
+                        "args": [ps("h_part"), pa(6), pa(8), pa(10), ps("fg0"), ps("fg1"), ps("fg2"), pa(19)],
+                        "when": {"var": "tokens", "max": 8},
+                    },
+                    {
+                        "module": "loop_ctrl_gemm",
+                        "entry": "kern_ctrl_s2_3x_m16",
+                        "params": ["in buffer<bf16>"] * 6 + ["out buffer<f32>", "i32"],
+                        "grid": [8, 6, 3],
+                        "block": [128, 1, 1],
+                        "pdl": True,
+                        "args": [ps("cat0"), ps("cat1"), ps("cat2"), pa(5), pa(7), pa(9), ps("h_part"), pa(19)],
+                        "when": {"var": "tokens", "min": 9, "max": 16},
+                    },
+                    {
+                        "module": "loop_ctrl_gemm",
+                        "entry": "kern_ctrl_s3_3x_m16",
+                        "params": ["in buffer<f32>"] + ["in buffer<bf16>"] * 3 + ["out buffer<f32>"] * 3 + ["i32"],
+                        "grid": [48, 3, 1],
+                        "block": [384, 1, 1],
+                        "pdl": True,
+                        "args": [ps("h_part"), pa(6), pa(8), pa(10), ps("fg0"), ps("fg1"), ps("fg2"), pa(19)],
+                        "when": {"var": "tokens", "min": 9, "max": 16},
+                    },
+                    {
                         "entry": "extern:cublaslt_bf16_tn",
                         "params": ["in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "i32"],
                         "args": [ps("cat0"), pa(5), ps("h0"), pa(19), i32(RANK), i32(2 * H)],
-                        "when": {"var": "tokens", "max": 64},
+                        "when": {"var": "tokens", "min": 17, "max": 64},
                     },
                     {
                         "entry": "extern:cublaslt_bf16_tn",
                         "params": ["in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "i32"],
                         "args": [ps("cat1"), pa(7), ps("h1"), pa(19), i32(RANK), i32(2 * H)],
-                        "when": {"var": "tokens", "max": 64},
+                        "when": {"var": "tokens", "min": 17, "max": 64},
                     },
                     {
                         "entry": "extern:cublaslt_bf16_tn",
                         "params": ["in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "i32"],
                         "args": [ps("cat2"), pa(9), ps("h2"), pa(19), i32(RANK), i32(2 * H)],
-                        "when": {"var": "tokens", "max": 64},
+                        "when": {"var": "tokens", "min": 17, "max": 64},
                     },
                     {
                         "entry": "extern:cublas_bf16_tn_f32",
                         "params": ["in buffer<bf16>", "in buffer<bf16>", "out buffer<f32>", "i32", "i32", "i32"],
                         "args": [ps("h0"), pa(6), ps("fg0"), pa(19), i32(2 * H), i32(RANK)],
-                        "when": {"var": "tokens", "max": 64},
+                        "when": {"var": "tokens", "min": 17, "max": 64},
                     },
                     {
                         "entry": "extern:cublas_bf16_tn_f32",
                         "params": ["in buffer<bf16>", "in buffer<bf16>", "out buffer<f32>", "i32", "i32", "i32"],
                         "args": [ps("h1"), pa(8), ps("fg1"), pa(19), i32(2 * H), i32(RANK)],
-                        "when": {"var": "tokens", "max": 64},
+                        "when": {"var": "tokens", "min": 17, "max": 64},
                     },
                     {
                         "entry": "extern:cublas_bf16_tn_f32",
                         "params": ["in buffer<bf16>", "in buffer<bf16>", "out buffer<f32>", "i32", "i32", "i32"],
                         "args": [ps("h2"), pa(10), ps("fg2"), pa(19), i32(2 * H), i32(RANK)],
-                        "when": {"var": "tokens", "max": 64},
+                        "when": {"var": "tokens", "min": 17, "max": 64},
                     },
                     {
                         "module": "loop_controller",
@@ -865,6 +905,7 @@ def register_ops(
                             "fg0": {"dtype": "f32", "shape": ["tokens", 2 * H]},
                             "fg1": {"dtype": "f32", "shape": [64, 2 * H]},
                             "fg2": {"dtype": "f32", "shape": [64, 2 * H]},
+                            "h_part": {"dtype": "f32", "shape": [3 * 6 * 16, RANK]},
                         },
                         "launches": pa_launches,
                     },
@@ -895,6 +936,7 @@ def register_ops(
                         "cat": {"dtype": "bf16", "shape": ["tokens", 2 * H]},
                         "h": {"dtype": "bf16", "shape": ["tokens", RANK]},
                         "fg": {"dtype": "f32", "shape": ["tokens", 2 * H]},
+                        "h_part": {"dtype": "f32", "shape": [18 * 16, RANK]},
                     },
                     "launches": [
                         {
@@ -918,14 +960,56 @@ def register_ops(
                             "args": [pm(0), pm(1), pm(2), pm(3), pm(7), pms("cat"), pm(9), pm(10), pm(11), pm(12)],
                         },
                         {
+                            "module": "loop_ctrl_gemm",
+                            "entry": "kern_ctrl_s2_1x_m8",
+                            "params": ["in buffer<bf16>", "in buffer<bf16>", "out buffer<f32>", "i32"],
+                            "grid": [8, 18, 1],
+                            "block": [128, 1, 1],
+                            "pdl": True,
+                            "args": [pms("cat"), pm(4), pms("h_part"), pm(10)],
+                            "when": {"var": "tokens", "max": 8},
+                        },
+                        {
+                            "module": "loop_ctrl_gemm",
+                            "entry": "kern_ctrl_s3_1x_m8",
+                            "params": ["in buffer<f32>", "in buffer<bf16>", "out buffer<f32>", "i32"],
+                            "grid": [144, 1, 1],
+                            "block": [128, 1, 1],
+                            "pdl": True,
+                            "args": [pms("h_part"), pm(5), pms("fg"), pm(10)],
+                            "when": {"var": "tokens", "max": 8},
+                        },
+                        {
+                            "module": "loop_ctrl_gemm",
+                            "entry": "kern_ctrl_s2_1x_m16",
+                            "params": ["in buffer<bf16>", "in buffer<bf16>", "out buffer<f32>", "i32"],
+                            "grid": [8, 18, 1],
+                            "block": [128, 1, 1],
+                            "pdl": True,
+                            "args": [pms("cat"), pm(4), pms("h_part"), pm(10)],
+                            "when": {"var": "tokens", "min": 9, "max": 16},
+                        },
+                        {
+                            "module": "loop_ctrl_gemm",
+                            "entry": "kern_ctrl_s3_1x_m16",
+                            "params": ["in buffer<f32>", "in buffer<bf16>", "out buffer<f32>", "i32"],
+                            "grid": [144, 1, 1],
+                            "block": [128, 1, 1],
+                            "pdl": True,
+                            "args": [pms("h_part"), pm(5), pms("fg"), pm(10)],
+                            "when": {"var": "tokens", "min": 9, "max": 16},
+                        },
+                        {
                             "entry": "extern:cublaslt_bf16_tn",
                             "params": ["in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "i32"],
                             "args": [pms("cat"), pm(4), pms("h"), pm(10), i32(RANK), i32(2 * H)],
+                            "when": {"var": "tokens", "min": 17},
                         },
                         {
                             "entry": "extern:cublas_bf16_tn_f32",
                             "params": ["in buffer<bf16>", "in buffer<bf16>", "out buffer<f32>", "i32", "i32", "i32"],
                             "args": [pms("h"), pm(5), pms("fg"), pm(10), i32(2 * H), i32(RANK)],
+                            "when": {"var": "tokens", "min": 17},
                         },
                         {
                             "module": "loop_controller",
@@ -974,6 +1058,7 @@ def register_ops(
                         "cat": {"dtype": "bf16", "shape": ["tokens", 2 * H]},
                         "h": {"dtype": "bf16", "shape": ["tokens", RANK]},
                         "fg": {"dtype": "f32", "shape": ["tokens", 2 * H]},
+                        "h_part": {"dtype": "f32", "shape": [18 * 16, RANK]},
                     },
                     "launches": [
                         {
@@ -1001,14 +1086,56 @@ def register_ops(
                             ],
                         },
                         {
+                            "module": "loop_ctrl_gemm",
+                            "entry": "kern_ctrl_s2_1x_m8",
+                            "params": ["in buffer<bf16>", "in buffer<bf16>", "out buffer<f32>", "i32"],
+                            "grid": [8, 18, 1],
+                            "block": [128, 1, 1],
+                            "pdl": True,
+                            "args": [pmas("cat"), pma(5), pmas("h_part"), pma(11)],
+                            "when": {"var": "tokens", "max": 8},
+                        },
+                        {
+                            "module": "loop_ctrl_gemm",
+                            "entry": "kern_ctrl_s3_1x_m8",
+                            "params": ["in buffer<f32>", "in buffer<bf16>", "out buffer<f32>", "i32"],
+                            "grid": [144, 1, 1],
+                            "block": [128, 1, 1],
+                            "pdl": True,
+                            "args": [pmas("h_part"), pma(6), pmas("fg"), pma(11)],
+                            "when": {"var": "tokens", "max": 8},
+                        },
+                        {
+                            "module": "loop_ctrl_gemm",
+                            "entry": "kern_ctrl_s2_1x_m16",
+                            "params": ["in buffer<bf16>", "in buffer<bf16>", "out buffer<f32>", "i32"],
+                            "grid": [8, 18, 1],
+                            "block": [128, 1, 1],
+                            "pdl": True,
+                            "args": [pmas("cat"), pma(5), pmas("h_part"), pma(11)],
+                            "when": {"var": "tokens", "min": 9, "max": 16},
+                        },
+                        {
+                            "module": "loop_ctrl_gemm",
+                            "entry": "kern_ctrl_s3_1x_m16",
+                            "params": ["in buffer<f32>", "in buffer<bf16>", "out buffer<f32>", "i32"],
+                            "grid": [144, 1, 1],
+                            "block": [128, 1, 1],
+                            "pdl": True,
+                            "args": [pmas("h_part"), pma(6), pmas("fg"), pma(11)],
+                            "when": {"var": "tokens", "min": 9, "max": 16},
+                        },
+                        {
                             "entry": "extern:cublaslt_bf16_tn",
                             "params": ["in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "i32"],
                             "args": [pmas("cat"), pma(5), pmas("h"), pma(11), i32(RANK), i32(2 * H)],
+                            "when": {"var": "tokens", "min": 17},
                         },
                         {
                             "entry": "extern:cublas_bf16_tn_f32",
                             "params": ["in buffer<bf16>", "in buffer<bf16>", "out buffer<f32>", "i32", "i32", "i32"],
                             "args": [pmas("h"), pma(6), pmas("fg"), pma(11), i32(2 * H), i32(RANK)],
+                            "when": {"var": "tokens", "min": 17},
                         },
                         {
                             "module": "loop_controller",

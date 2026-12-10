@@ -10,6 +10,7 @@ from pathlib import Path
 import triton
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
+from arch import ARCH, BUILD_DIR, TRITON_ARCH  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -77,7 +78,7 @@ def build(args) -> None:
     if not args.skip_version_check and triton.__version__ != "3.8.0":
         raise SystemExit(f"Expected Triton 3.8.0, got {triton.__version__}")
 
-    out = ROOT / "build" / "sm_120"
+    out = BUILD_DIR
     out.mkdir(parents=True, exist_ok=True)
     if args.clean:
         for p in out.glob("*.ptx"):
@@ -105,7 +106,7 @@ def build(args) -> None:
             flush=True,
         )
         payload = {
-            "architecture": "sm_120a",
+            "architecture": ARCH,
             "triton": triton.__version__,
             "warp_size": args.warp_size,
             "modules": dict(sorted(merged_modules.items())),
@@ -118,7 +119,7 @@ def build(args) -> None:
         tmp.replace(dsl_json_path)
         return
 
-    target = GPUTarget("cuda", 120, args.warp_size)
+    target = GPUTarget("cuda", TRITON_ARCH, args.warp_size)
     for spec in all_specs:
         name = spec["name"]
         kernel = spec["kernel"]
@@ -162,7 +163,7 @@ def build(args) -> None:
             "name": name,
             "milestone": spec["milestone"],
             "kind": "triton",
-            "architecture": "sm_120a",
+            "architecture": ARCH,
             "triton": triton.__version__,
             "source": cubin_path.name,
             "ptx": ptx_path.name,
@@ -181,7 +182,7 @@ def build(args) -> None:
         print(f"Built DSL {name} ({sha[:12]}...) shared={compiled.metadata.shared}", flush=True)
 
     payload = {
-        "architecture": "sm_120a",
+        "architecture": ARCH,
         "triton": triton.__version__,
         "warp_size": args.warp_size,
         "modules": dict(sorted(merged_modules.items())),

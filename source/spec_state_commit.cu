@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SM120 state capture, embedding, verify vocab masking, sampling expansion,
 // and rollback-safe sconv / SWA / f_rnn commit kernels for DSpark MTP.
+#include "fp8_bf16.cuh"
 #include <cuda_bf16.h>
 #include <math.h>
 #include <stdint.h>
+#include <type_traits>
 
 using B = __nv_bfloat16;
 
@@ -907,9 +909,37 @@ __device__ __forceinline__ uint4 ld_w_fp8_v4(const void* ptr) {
   return r;
 }
 
+__device__ __forceinline__ u32x8 ld_w_fp8_v8(const void* ptr) {
+  u32x8 r;
+  asm volatile(
+      "ld.global.nc.L1::no_allocate.L2::256B.v8.u32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+      : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]),
+        "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7])
+      : "l"(ptr));
+  return r;
+}
+
+__device__ __forceinline__ bool is_fp8_v8_aligned(const B* A, const uint8_t* W, int K) {
+  return ((K & 127) == 0)
+      && ((reinterpret_cast<uintptr_t>(A) & 31u) == 0u)
+      && ((reinterpret_cast<uintptr_t>(W) & 31u) == 0u);
+}
+
+__device__ __forceinline__ void mma_v8_m8_step(float (&d)[4], const u32x8& x0, const u32x8& w) {
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(x0.v[2 * i]), "r"(0u), "r"(x0.v[2 * i + 1]), "r"(0u),
+          "r"(w.v[2 * i]), "r"(w.v[2 * i + 1]));
+  }
+}
+
 __device__ __forceinline__ uint32_t cvt_e4m3x2_to_bf16x2(uint16_t raw) {
   uint32_t res;
-  asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(res) : "h"(raw));
+  res = kern_e4m3x2_to_bf16x2(raw);
   return res;
 }
 
@@ -924,6 +954,23 @@ __device__ __forceinline__ u32x8 unpack_fp8_v4_to_bf16_v8(const uint4& w) {
   out.v[6] = cvt_e4m3x2_to_bf16x2(static_cast<uint16_t>(w.w & 0xFFFFu));
   out.v[7] = cvt_e4m3x2_to_bf16x2(static_cast<uint16_t>(w.w >> 16));
   return out;
+}
+
+__device__ __forceinline__ void mma_fp8_v8_m8(
+    float (&d)[4], const u32x8& xl, const u32x8& xh, const u32x8& wv8) {
+  const uint4 w0 = make_uint4(wv8.v[0], wv8.v[1], wv8.v[2], wv8.v[3]);
+  const uint4 w1 = make_uint4(wv8.v[4], wv8.v[5], wv8.v[6], wv8.v[7]);
+  mma_v8_m8_step(d, xl, unpack_fp8_v4_to_bf16_v8(w0));
+  mma_v8_m8_step(d, xh, unpack_fp8_v4_to_bf16_v8(w1));
+}
+
+__device__ __forceinline__ void mma_fp8_v8_m16(
+    float (&d)[4], const u32x8& x0l, const u32x8& x1l,
+    const u32x8& x0h, const u32x8& x1h, const u32x8& wv8) {
+  const uint4 w0 = make_uint4(wv8.v[0], wv8.v[1], wv8.v[2], wv8.v[3]);
+  const uint4 w1 = make_uint4(wv8.v[4], wv8.v[5], wv8.v[6], wv8.v[7]);
+  mma_v8_step(d, x0l, x1l, unpack_fp8_v4_to_bf16_v8(w0));
+  mma_v8_step(d, x0h, x1h, unpack_fp8_v4_to_bf16_v8(w1));
 }
 
 __device__ __forceinline__ bool is_fp8_v4_aligned(const B* A, const uint8_t* W, int K) {
@@ -956,6 +1003,111 @@ __device__ __noinline__ void fallback_gemm_w8a16_fp8(
     }
   }
   pdl_launch_dependents();
+}
+
+// M <= 16, K <= kXregIters * 512 (DSpark lm_head: N = 201024, K = 2304). The A fragments of a warp's K slice
+// are the same for every N tile, so they are loaded once into registers; the tile loop only streams W (all
+// K chunks of a tile issued at once). The generic kernel re-reads A from L2 per tile, ~3.7x the W bytes.
+constexpr int kXregIters = 5;
+
+__device__ __forceinline__ void run_w8a16_fp8_xreg_pdl(
+    const B* __restrict__ A,
+    const uint8_t* __restrict__ W,
+    const float* __restrict__ S,
+    B* __restrict__ C,
+    int M, int N, int K) {
+  constexpr int WARPS_K = 8;
+  constexpr int K_STEP = 64 * WARPS_K;
+  if (M <= 0 || N <= 0 || K <= 0) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+  if (!is_fp8_v4_aligned(A, W, K) || K > kXregIters * K_STEP || M > 16) {
+    fallback_gemm_w8a16_fp8(A, W, S, C, M, N, K);
+    return;
+  }
+  const int num_tiles = (N + 7) / 8;
+  if (blockIdx.x >= num_tiles) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int k0 = warp * 64;
+  __shared__ float4 s_red[WARPS_K - 1][32];
+  const bool c_align4 = ((N & 1) == 0) && ((reinterpret_cast<uintptr_t>(C) & 3u) == 0u);
+
+  auto ld_w_tile = [&](int tile, uint4 (&wv)[kXregIters]) {
+    const int n_row = tile * 8 + g;
+    const uint8_t* w_row = W + static_cast<int64_t>(n_row) * K + t * 16;
+#pragma unroll
+    for (int it = 0; it < kXregIters; ++it) {
+      const int k = k0 + it * K_STEP;
+      wv[it] = (n_row < N && k < K) ? ld_w_fp8_v4(w_row + k) : make_uint4(0u, 0u, 0u, 0u);
+    }
+  };
+
+  uint4 wv[kXregIters];
+  ld_w_tile(blockIdx.x, wv);
+  pdl_wait();
+
+  u32x8 x0[kXregIters], x1[kXregIters];
+  const B* a_base = A + t * 16;
+#pragma unroll
+  for (int it = 0; it < kXregIters; ++it) {
+    const int k = k0 + it * K_STEP;
+    x0[it] = (g < M && k < K) ? ld_x_v8(a_base + static_cast<int64_t>(g) * K + k) : u32x8{};
+    x1[it] = (g + 8 < M && k < K) ? ld_x_v8(a_base + static_cast<int64_t>(g + 8) * K + k) : u32x8{};
+  }
+
+  for (int tile = blockIdx.x; tile < num_tiles; tile += gridDim.x) {
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int it = 0; it < kXregIters; ++it) {
+      mma_v8_step(acc, x0[it], x1[it], unpack_fp8_v4_to_bf16_v8(wv[it]));
+    }
+    const int next = tile + gridDim.x;
+    if (next < num_tiles) ld_w_tile(next, wv);
+
+    if (warp > 0) s_red[warp - 1][lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    __syncthreads();
+    if (next >= num_tiles) pdl_launch_dependents();
+    if (warp == 0) {
+#pragma unroll
+      for (int w = 0; w < WARPS_K - 1; ++w) {
+        const float4 v = s_red[w][lane];
+        acc[0] += v.x;
+        acc[1] += v.y;
+        acc[2] += v.z;
+        acc[3] += v.w;
+      }
+      const int col0 = tile * 8 + 2 * t;
+      const bool c0_ok = col0 < N, c1_ok = col0 + 1 < N;
+      if (c0_ok) {
+        const float s0 = S[col0];
+        const float s1 = c1_ok ? S[col0 + 1] : 0.0f;
+        auto store = [&](int m, float lo, float hi) {
+          if (m >= M) return;
+          B* dst = C + static_cast<int64_t>(m) * N + col0;
+          if (c1_ok && c_align4) {
+            *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(lo * s0, hi * s1);
+          } else {
+            dst[0] = __float2bfloat16_rn(lo * s0);
+            if (c1_ok) dst[1] = __float2bfloat16_rn(hi * s1);
+          }
+        };
+        store(g, acc[0], acc[1]);
+        store(g + 8, acc[2], acc[3]);
+      }
+    }
+    if (next < num_tiles) __syncthreads();
+  }
 }
 
 template <int M_TILES, bool M_LE_8, int N_TILES, bool PREFETCH = true>
@@ -1559,7 +1711,713 @@ __device__ __forceinline__ void run_w8a16_fp8_mma_m64_2wg_pdl(
   }
 }
 
+template <int N_TILES, bool M_LE_8 = true>
+__device__ __forceinline__ void run_w8a16_fp8_1w_pdl(
+    const B* __restrict__ A, const uint8_t* __restrict__ W, const float* __restrict__ S,
+    B* __restrict__ C, int M, int N, int K) {
+  if (M <= 0 || N <= 0 || K <= 0) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+  constexpr int kMaxM = M_LE_8 ? 8 : 16;
+  if (M > kMaxM || !is_fp8_v8_aligned(A, W, K)) {
+    fallback_gemm_w8a16_fp8(A, W, S, C, M, N, K);
+    return;
+  }
+
+  constexpr int BN = 8 * N_TILES;
+  const int num_tiles = (N + BN - 1) / BN;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int nwarps = blockDim.x >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int g_warp = blockIdx.x * nwarps + warp;
+  const int stride_w = gridDim.x * nwarps;
+  const bool c_align4 = ((N & 1) == 0) && ((reinterpret_cast<uintptr_t>(C) & 3u) == 0u);
+
+  if (g_warp >= num_tiles) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+
+  const B* a0_row = (g < M) ? (A + static_cast<int64_t>(g) * K + t * 32) : nullptr;
+  const B* a1_row = (!M_LE_8 && (g + 8) < M) ? (A + static_cast<int64_t>(g + 8) * K + t * 32) : nullptr;
+  bool did_wait = false;
+
+  for (int tile = g_warp; tile < num_tiles; tile += stride_w) {
+    const uint8_t* w_base[N_TILES];
+    bool w_ok[N_TILES];
+    u32x8 w_cur[N_TILES];
+#pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+      const int n_row = tile * BN + nt * 8 + g;
+      w_ok[nt] = n_row < N;
+      w_base[nt] = W + static_cast<int64_t>(n_row) * K + t * 32;
+      w_cur[nt] = w_ok[nt] ? ld_w_fp8_v8(w_base[nt]) : u32x8{};
+    }
+    if (!did_wait) {
+      pdl_wait();
+      did_wait = true;
+    }
+
+    float acc[N_TILES][4];
+#pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+      acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+    }
+
+    for (int k = 0; k < K; k += 128) {
+      const int kn = k + 128;
+      u32x8 w_nxt[N_TILES];
+#pragma unroll
+      for (int nt = 0; nt < N_TILES; ++nt) {
+        w_nxt[nt] = (w_ok[nt] && kn < K) ? ld_w_fp8_v8(w_base[nt] + kn) : u32x8{};
+      }
+      u32x8 x0l = a0_row ? ld_x_v8(a0_row + k) : u32x8{};
+      u32x8 x0h = a0_row ? ld_x_v8(a0_row + k + 16) : u32x8{};
+      if constexpr (M_LE_8) {
+#pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+          mma_fp8_v8_m8(acc[nt], x0l, x0h, w_cur[nt]);
+          w_cur[nt] = w_nxt[nt];
+        }
+      } else {
+        u32x8 x1l = a1_row ? ld_x_v8(a1_row + k) : u32x8{};
+        u32x8 x1h = a1_row ? ld_x_v8(a1_row + k + 16) : u32x8{};
+#pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+          mma_fp8_v8_m16(acc[nt], x0l, x1l, x0h, x1h, w_cur[nt]);
+          w_cur[nt] = w_nxt[nt];
+        }
+      }
+    }
+
+    if (tile + stride_w >= num_tiles) {
+      pdl_launch_dependents();
+    }
+
+#pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+      const int col0 = tile * BN + nt * 8 + 2 * t;
+      const bool c0_ok = col0 < N;
+      const bool c1_ok = col0 + 1 < N;
+      if (c0_ok) {
+        const float s0 = S[col0];
+        const float s1 = c1_ok ? S[col0 + 1] : 0.0f;
+        if (g < M) {
+          B* dst = C + static_cast<int64_t>(g) * N + col0;
+          if (c1_ok && c_align4) {
+            *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(acc[nt][0] * s0, acc[nt][1] * s1);
+          } else {
+            dst[0] = __float2bfloat16_rn(acc[nt][0] * s0);
+            if (c1_ok) dst[1] = __float2bfloat16_rn(acc[nt][1] * s1);
+          }
+        }
+        if constexpr (!M_LE_8) {
+          if (g + 8 < M) {
+            B* dst = C + static_cast<int64_t>(g + 8) * N + col0;
+            if (c1_ok && c_align4) {
+              *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(acc[nt][2] * s0, acc[nt][3] * s1);
+            } else {
+              dst[0] = __float2bfloat16_rn(acc[nt][2] * s0);
+              if (c1_ok) dst[1] = __float2bfloat16_rn(acc[nt][3] * s1);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+__device__ __forceinline__ void run_w8a16_fp8_m64_4w_pdl(
+    const B* __restrict__ A, const uint8_t* __restrict__ W, const float* __restrict__ S,
+    B* __restrict__ C, int M, int N, int K) {
+  if (M <= 0 || N <= 0 || K <= 0) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+  if (M > 64 || !is_fp8_v8_aligned(A, W, K)) {
+    run_w8a16_fp8_mma_m64_2wg_pdl<2>(A, W, S, C, M, N, K);
+    return;
+  }
+
+  constexpr int N_TILES = 2;
+  constexpr int BN = 8 * N_TILES;
+  const int num_tiles = (N + BN - 1) / BN;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int n_grp = warp >> 2;
+  const int m_w = warp & 3;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const bool c_align4 = ((N & 1) == 0) && ((reinterpret_cast<uintptr_t>(C) & 3u) == 0u);
+
+  const int first_tile = blockIdx.x * 2 + n_grp;
+  if (m_w * 16 >= M || first_tile >= num_tiles) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+
+  const int m0 = m_w * 16 + g;
+  const int m1 = m0 + 8;
+  const B* a0_row = (m0 < M) ? (A + static_cast<int64_t>(m0) * K + t * 32) : nullptr;
+  const B* a1_row = (m1 < M) ? (A + static_cast<int64_t>(m1) * K + t * 32) : nullptr;
+  bool did_wait = false;
+
+  for (int tile = first_tile; tile < num_tiles; tile += gridDim.x * 2) {
+    const uint8_t* w_base[N_TILES];
+    bool w_ok[N_TILES];
+    u32x8 w_cur[N_TILES];
+#pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+      const int n_row = tile * BN + nt * 8 + g;
+      w_ok[nt] = n_row < N;
+      w_base[nt] = W + static_cast<int64_t>(n_row) * K + t * 32;
+      w_cur[nt] = w_ok[nt] ? ld_w_fp8_v8(w_base[nt]) : u32x8{};
+    }
+    if (!did_wait) {
+      pdl_wait();
+      did_wait = true;
+    }
+
+    float acc[N_TILES][4];
+#pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+      acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+    }
+
+    for (int k = 0; k < K; k += 128) {
+      const int kn = k + 128;
+      u32x8 w_nxt[N_TILES];
+#pragma unroll
+      for (int nt = 0; nt < N_TILES; ++nt) {
+        w_nxt[nt] = (w_ok[nt] && kn < K) ? ld_w_fp8_v8(w_base[nt] + kn) : u32x8{};
+      }
+      u32x8 x0l = a0_row ? ld_x_v8(a0_row + k) : u32x8{};
+      u32x8 x0h = a0_row ? ld_x_v8(a0_row + k + 16) : u32x8{};
+      u32x8 x1l = a1_row ? ld_x_v8(a1_row + k) : u32x8{};
+      u32x8 x1h = a1_row ? ld_x_v8(a1_row + k + 16) : u32x8{};
+#pragma unroll
+      for (int nt = 0; nt < N_TILES; ++nt) {
+        mma_fp8_v8_m16(acc[nt], x0l, x1l, x0h, x1h, w_cur[nt]);
+        w_cur[nt] = w_nxt[nt];
+      }
+    }
+
+    if (tile + gridDim.x * 2 >= num_tiles) {
+      pdl_launch_dependents();
+    }
+
+#pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+      const int col0 = tile * BN + nt * 8 + 2 * t;
+      const bool c0_ok = col0 < N;
+      const bool c1_ok = col0 + 1 < N;
+      if (c0_ok) {
+        const float s0 = S[col0];
+        const float s1 = c1_ok ? S[col0 + 1] : 0.0f;
+        if (m0 < M) {
+          B* dst = C + static_cast<int64_t>(m0) * N + col0;
+          if (c1_ok && c_align4) {
+            *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(acc[nt][0] * s0, acc[nt][1] * s1);
+          } else {
+            dst[0] = __float2bfloat16_rn(acc[nt][0] * s0);
+            if (c1_ok) dst[1] = __float2bfloat16_rn(acc[nt][1] * s1);
+          }
+        }
+        if (m1 < M) {
+          B* dst = C + static_cast<int64_t>(m1) * N + col0;
+          if (c1_ok && c_align4) {
+            *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(acc[nt][2] * s0, acc[nt][3] * s1);
+          } else {
+            dst[0] = __float2bfloat16_rn(acc[nt][2] * s0);
+            if (c1_ok) dst[1] = __float2bfloat16_rn(acc[nt][3] * s1);
+          }
+        }
+      }
+    }
+  }
+}
+
+template <int WARPS_K, bool M_LE_8 = true>
+__device__ __forceinline__ void run_w8a16_fp8_proj_v8_pdl(
+    const B* __restrict__ A, const uint8_t* __restrict__ W, const float* __restrict__ S,
+    B* __restrict__ C, int M, int N, int K) {
+  if (M <= 0 || N <= 0 || K <= 0) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+  constexpr int kMaxM = M_LE_8 ? 8 : 16;
+  if (M > kMaxM || !is_fp8_v8_aligned(A, W, K)) {
+    run_w8a16_fp8_mma_pdl<1, M_LE_8, 1, true>(A, W, S, C, M, N, K);
+    return;
+  }
+
+  constexpr int K_STEP = WARPS_K * 128;
+  const int num_tiles = (N + 7) / 8;
+  if (blockIdx.x >= num_tiles) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int k0 = warp * 128;
+  const bool c_align4 = ((N & 1) == 0) && ((reinterpret_cast<uintptr_t>(C) & 3u) == 0u);
+
+  using RedT = typename std::conditional<M_LE_8, float2, float4>::type;
+  __shared__ RedT s_red[2][WARPS_K - 1][32];
+  const B* a0_row = (g < M) ? (A + static_cast<int64_t>(g) * K + t * 32) : nullptr;
+  const B* a1_row = (!M_LE_8 && (g + 8) < M) ? (A + static_cast<int64_t>(g + 8) * K + t * 32) : nullptr;
+  bool did_wait = false;
+  int buf_idx = 0;
+
+  for (int tile = blockIdx.x; tile < num_tiles; tile += gridDim.x) {
+    const int n_row = tile * 8 + g;
+    const bool w_ok = n_row < N;
+    const uint8_t* w_base = W + static_cast<int64_t>(n_row) * K + t * 32;
+    u32x8 w_cur = (w_ok && k0 < K) ? ld_w_fp8_v8(w_base + k0) : u32x8{};
+    if (!did_wait) {
+      pdl_wait();
+      did_wait = true;
+    }
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int k = k0; k < K; k += K_STEP) {
+      const int kn = k + K_STEP;
+      u32x8 w_nxt = (w_ok && kn < K) ? ld_w_fp8_v8(w_base + kn) : u32x8{};
+      u32x8 x0l = a0_row ? ld_x_v8(a0_row + k) : u32x8{};
+      u32x8 x0h = a0_row ? ld_x_v8(a0_row + k + 16) : u32x8{};
+      if constexpr (M_LE_8) {
+        mma_fp8_v8_m8(acc, x0l, x0h, w_cur);
+      } else {
+        u32x8 x1l = a1_row ? ld_x_v8(a1_row + k) : u32x8{};
+        u32x8 x1h = a1_row ? ld_x_v8(a1_row + k + 16) : u32x8{};
+        mma_fp8_v8_m16(acc, x0l, x1l, x0h, x1h, w_cur);
+      }
+      w_cur = w_nxt;
+    }
+
+    if (warp > 0) {
+      if constexpr (M_LE_8) {
+        s_red[buf_idx][warp - 1][lane] = make_float2(acc[0], acc[1]);
+      } else {
+        s_red[buf_idx][warp - 1][lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+      }
+    }
+    __syncthreads();
+    if (tile + gridDim.x >= num_tiles) {
+      pdl_launch_dependents();
+    }
+    if (warp == 0) {
+      float a0 = acc[0], a1 = acc[1], a2 = acc[2], a3 = acc[3];
+#pragma unroll
+      for (int w = 0; w < WARPS_K - 1; ++w) {
+        if constexpr (M_LE_8) {
+          const float2 v = s_red[buf_idx][w][lane];
+          a0 += v.x;
+          a1 += v.y;
+        } else {
+          const float4 v = s_red[buf_idx][w][lane];
+          a0 += v.x;
+          a1 += v.y;
+          a2 += v.z;
+          a3 += v.w;
+        }
+      }
+      const int col0 = tile * 8 + 2 * t;
+      const bool c0_ok = col0 < N;
+      const bool c1_ok = col0 + 1 < N;
+      if (c0_ok) {
+        const float s0 = S[col0];
+        const float s1 = c1_ok ? S[col0 + 1] : 0.0f;
+        if (g < M) {
+          B* dst = C + static_cast<int64_t>(g) * N + col0;
+          if (c1_ok && c_align4) {
+            *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(a0 * s0, a1 * s1);
+          } else {
+            dst[0] = __float2bfloat16_rn(a0 * s0);
+            if (c1_ok) dst[1] = __float2bfloat16_rn(a1 * s1);
+          }
+        }
+        if constexpr (!M_LE_8) {
+          if (g + 8 < M) {
+            B* dst = C + static_cast<int64_t>(g + 8) * N + col0;
+            if (c1_ok && c_align4) {
+              *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(a2 * s0, a3 * s1);
+            } else {
+              dst[0] = __float2bfloat16_rn(a2 * s0);
+              if (c1_ok) dst[1] = __float2bfloat16_rn(a3 * s1);
+            }
+          }
+        }
+      }
+    }
+    buf_idx ^= 1;
+  }
+}
+
+template <bool M_LE_8 = true>
+__device__ __forceinline__ void run_w8a16_fp8_gateup_2t2k_pdl(
+    const B* __restrict__ A, const uint8_t* __restrict__ W, const float* __restrict__ S,
+    B* __restrict__ Y, int M, int N_half, int K) {
+  if (M <= 0 || N_half <= 0 || K <= 0) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+  constexpr int kMaxM = M_LE_8 ? 8 : 16;
+  if (M > kMaxM || !is_fp8_v8_aligned(A, W, K)) {
+    run_w8a16_fp8_gate_up_silu_pdl<1, M_LE_8, true>(A, W, S, Y, M, N_half, K);
+    return;
+  }
+
+  constexpr int TILES_PER_CTA = 2;
+  constexpr int WARPS_K = 2;
+  constexpr int K_STEP = WARPS_K * 128;
+  const int num_tiles = (N_half + 7) / 8;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int t_loc = warp >> 1;
+  const int kw = warp & 1;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int k0 = kw * 128;
+  const bool y_align4 = ((N_half & 1) == 0) && ((reinterpret_cast<uintptr_t>(Y) & 3u) == 0u);
+
+  const int first_tile = blockIdx.x * TILES_PER_CTA + t_loc;
+  if (first_tile >= num_tiles) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+
+  __shared__ float4 s_red[2][TILES_PER_CTA][M_LE_8 ? 1 : 2][32];
+  const B* a0_row = (g < M) ? (A + static_cast<int64_t>(g) * K + t * 32) : nullptr;
+  const B* a1_row = (!M_LE_8 && (g + 8) < M) ? (A + static_cast<int64_t>(g + 8) * K + t * 32) : nullptr;
+  bool did_wait = false;
+  int buf_idx = 0;
+
+  for (int tile = first_tile; tile < num_tiles; tile += gridDim.x * TILES_PER_CTA) {
+    const int n_row = tile * 8 + g;
+    const bool ok = n_row < N_half;
+    const uint8_t* wg_b = W + static_cast<int64_t>(n_row) * K + t * 32;
+    const uint8_t* wu_b = W + static_cast<int64_t>(N_half + n_row) * K + t * 32;
+    u32x8 wg_cur = (ok && k0 < K) ? ld_w_fp8_v8(wg_b + k0) : u32x8{};
+    u32x8 wu_cur = (ok && k0 < K) ? ld_w_fp8_v8(wu_b + k0) : u32x8{};
+    if (!did_wait) {
+      pdl_wait();
+      did_wait = true;
+    }
+
+    float ag[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float au[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int k = k0; k < K; k += K_STEP) {
+      const int kn = k + K_STEP;
+      u32x8 wg_nxt = (ok && kn < K) ? ld_w_fp8_v8(wg_b + kn) : u32x8{};
+      u32x8 wu_nxt = (ok && kn < K) ? ld_w_fp8_v8(wu_b + kn) : u32x8{};
+      u32x8 x0l = a0_row ? ld_x_v8(a0_row + k) : u32x8{};
+      u32x8 x0h = a0_row ? ld_x_v8(a0_row + k + 16) : u32x8{};
+      if constexpr (M_LE_8) {
+        mma_fp8_v8_m8(ag, x0l, x0h, wg_cur);
+        mma_fp8_v8_m8(au, x0l, x0h, wu_cur);
+      } else {
+        u32x8 x1l = a1_row ? ld_x_v8(a1_row + k) : u32x8{};
+        u32x8 x1h = a1_row ? ld_x_v8(a1_row + k + 16) : u32x8{};
+        mma_fp8_v8_m16(ag, x0l, x1l, x0h, x1h, wg_cur);
+        mma_fp8_v8_m16(au, x0l, x1l, x0h, x1h, wu_cur);
+      }
+      wg_cur = wg_nxt;
+      wu_cur = wu_nxt;
+    }
+
+    if (kw > 0) {
+      s_red[buf_idx][t_loc][0][lane] = make_float4(ag[0], ag[1], au[0], au[1]);
+      if constexpr (!M_LE_8) {
+        s_red[buf_idx][t_loc][1][lane] = make_float4(ag[2], ag[3], au[2], au[3]);
+      }
+    }
+    __syncthreads();
+    if (tile + gridDim.x * TILES_PER_CTA >= num_tiles) {
+      pdl_launch_dependents();
+    }
+    if (kw == 0) {
+      const int col0 = tile * 8 + 2 * t;
+      const bool c0_ok = col0 < N_half;
+      const bool c1_ok = col0 + 1 < N_half;
+      if (c0_ok) {
+        const float sg0 = S[col0], su0 = S[N_half + col0];
+        const float sg1 = c1_ok ? S[col0 + 1] : 0.0f;
+        const float su1 = c1_ok ? S[N_half + col0 + 1] : 0.0f;
+        auto write_row = [&](int row, float g0, float g1, float u0, float u1) {
+          if (row >= M) return;
+          const B y0 = silu_mul_bf16_exact(g0 * sg0, u0 * su0);
+          B* dst = Y + static_cast<int64_t>(row) * N_half + col0;
+          if (c1_ok) {
+            const B y1 = silu_mul_bf16_exact(g1 * sg1, u1 * su1);
+            if (y_align4) {
+              *reinterpret_cast<__nv_bfloat162*>(dst) = __halves2bfloat162(y0, y1);
+            } else {
+              dst[0] = y0;
+              dst[1] = y1;
+            }
+          } else {
+            dst[0] = y0;
+          }
+        };
+        const float4 v0 = s_red[buf_idx][t_loc][0][lane];
+        write_row(g, ag[0] + v0.x, ag[1] + v0.y, au[0] + v0.z, au[1] + v0.w);
+        if constexpr (!M_LE_8) {
+          const float4 v1 = s_red[buf_idx][t_loc][1][lane];
+          write_row(g + 8, ag[2] + v1.x, ag[3] + v1.y, au[2] + v1.z, au[3] + v1.w);
+        }
+      }
+    }
+    buf_idx ^= 1;
+  }
+}
+
 }  // namespace ds_gemm
+
+// SM103 256-bit v8.u32 FP8 DSpark entry points
+extern "C" __global__ __launch_bounds__(256, 3) void kern_dspark_lm_head_fp8_m8_1w_sm103(
+    const B* __restrict__ A, const uint8_t* __restrict__ W, const float* __restrict__ S,
+    B* __restrict__ C, int M, int N, int K) {
+  ds_gemm::run_w8a16_fp8_1w_pdl<2, true>(A, W, S, C, M, N, K);
+}
+extern "C" __global__ __launch_bounds__(256, 2) void kern_dspark_lm_head_fp8_m16_1w_sm103(
+    const B* __restrict__ A, const uint8_t* __restrict__ W, const float* __restrict__ S,
+    B* __restrict__ C, int M, int N, int K) {
+  ds_gemm::run_w8a16_fp8_1w_pdl<2, false>(A, W, S, C, M, N, K);
+}
+extern "C" __global__ __launch_bounds__(256, 2) void kern_dspark_lm_head_fp8_m64_4w_sm103(
+    const B* __restrict__ A, const uint8_t* __restrict__ W, const float* __restrict__ S,
+    B* __restrict__ C, int M, int N, int K) {
+  ds_gemm::run_w8a16_fp8_m64_4w_pdl(A, W, S, C, M, N, K);
+}
+extern "C" __global__ __launch_bounds__(288, 3) void kern_dspark_proj_fp8_m8_w9_sm103(
+    const B* __restrict__ A, const uint8_t* __restrict__ W, const float* __restrict__ S,
+    B* __restrict__ C, int M, int N, int K) {
+  ds_gemm::run_w8a16_fp8_proj_v8_pdl<9, true>(A, W, S, C, M, N, K);
+}
+extern "C" __global__ __launch_bounds__(288, 2) void kern_dspark_proj_fp8_m16_w9_sm103(
+    const B* __restrict__ A, const uint8_t* __restrict__ W, const float* __restrict__ S,
+    B* __restrict__ C, int M, int N, int K) {
+  ds_gemm::run_w8a16_fp8_proj_v8_pdl<9, false>(A, W, S, C, M, N, K);
+}
+extern "C" __global__ __launch_bounds__(384, 2) void kern_dspark_proj_fp8_m8_w12_sm103(
+    const B* __restrict__ A, const uint8_t* __restrict__ W, const float* __restrict__ S,
+    B* __restrict__ C, int M, int N, int K) {
+  ds_gemm::run_w8a16_fp8_proj_v8_pdl<12, true>(A, W, S, C, M, N, K);
+}
+extern "C" __global__ __launch_bounds__(384, 2) void kern_dspark_proj_fp8_m16_w12_sm103(
+    const B* __restrict__ A, const uint8_t* __restrict__ W, const float* __restrict__ S,
+    B* __restrict__ C, int M, int N, int K) {
+  ds_gemm::run_w8a16_fp8_proj_v8_pdl<12, false>(A, W, S, C, M, N, K);
+}
+extern "C" __global__ __launch_bounds__(128, 4) void kern_dspark_gate_up_silu_fp8_m8_sm103(
+    const B* __restrict__ A, const uint8_t* __restrict__ W, const float* __restrict__ S,
+    B* __restrict__ Y, int M, int N_half, int K) {
+  ds_gemm::run_w8a16_fp8_gateup_2t2k_pdl<true>(A, W, S, Y, M, N_half, K);
+}
+extern "C" __global__ __launch_bounds__(128, 4) void kern_dspark_gate_up_silu_fp8_m16_sm103(
+    const B* __restrict__ A, const uint8_t* __restrict__ W, const float* __restrict__ S,
+    B* __restrict__ Y, int M, int N_half, int K) {
+  ds_gemm::run_w8a16_fp8_gateup_2t2k_pdl<false>(A, W, S, Y, M, N_half, K);
+}
+
+// ===========================================================================
+// Fused Markov Step (state_concat + state_proj_f32 + gate_add) with PDL
+// Grid: [64, seqs, 1], Block: [128, 1, 1] (4 warps/CTA -> 256 warps = 256 channels)
+// Preloads all 3 rows of w_state [768, 512] and ctx[seq, step, c+{0,256,512}] BEFORE pdl_wait!
+// ===========================================================================
+extern "C" __global__ __launch_bounds__(128, 4) void kern_markov_step_fused_pdl(
+    const B* __restrict__ state_in,
+    const long long* __restrict__ prev_ids,
+    const B* __restrict__ table,
+    const B* __restrict__ w_state,
+    const float* __restrict__ ctx,
+    B* __restrict__ state_out,
+    B* __restrict__ latent_out,
+    int prev_off,
+    int prev_stride,
+    int step,
+    int num_steps) {
+  constexpr int kRank = 256;
+  constexpr int kIn = 512;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int c = blockIdx.x * 4 + warp;
+  const int seq = blockIdx.y;
+  if (c >= kRank) {
+    ds_gemm::pdl_wait();
+    ds_gemm::pdl_launch_dependents();
+    return;
+  }
+
+  // Preload all 3 rows of w_state (3 x 16 BF16 per lane via 256-bit v8 loads) BEFORE pdl_wait.
+  const int k_off = lane * 16;
+  const ds_gemm::u32x8 wg = ds_gemm::ld_w_v8(w_state + static_cast<int64_t>(c) * kIn + k_off);
+  const ds_gemm::u32x8 wc = ds_gemm::ld_w_v8(w_state + static_cast<int64_t>(c + kRank) * kIn + k_off);
+  const ds_gemm::u32x8 wo = ds_gemm::ld_w_v8(w_state + static_cast<int64_t>(c + 2 * kRank) * kIn + k_off);
+
+  ds_gemm::pdl_wait();
+
+  float ctx_g = 0.0f, ctx_c = 0.0f, ctx_o = 0.0f;
+  if (lane == 0) {
+    const float* ctx_base = ctx + (static_cast<int64_t>(seq) * num_steps + step) * (3 * kRank) + c;
+    ctx_g = ctx_base[0];
+    ctx_c = ctx_base[kRank];
+    ctx_o = ctx_base[2 * kRank];
+  }
+
+  const long long tok = prev_ids[static_cast<int64_t>(seq) * prev_stride + prev_off];
+  ds_gemm::u32x8 xv = {};
+  if (lane < 16) {
+    if (step > 0) {
+      xv = ds_gemm::ld_x_v8(state_in + static_cast<int64_t>(seq) * kRank + lane * 16);
+    }
+  } else {
+    xv = ds_gemm::ld_x_v8(table + tok * kRank + (lane - 16) * 16);
+  }
+
+  float ag = 0.0f, ac = 0.0f, ao = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float2 xf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.v[i]));
+    const float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wg.v[i]));
+    const float2 cf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wc.v[i]));
+    const float2 of = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wo.v[i]));
+    ag = fmaf(xf.x, gf.x, fmaf(xf.y, gf.y, ag));
+    ac = fmaf(xf.x, cf.x, fmaf(xf.y, cf.y, ac));
+    ao = fmaf(xf.x, of.x, fmaf(xf.y, of.y, ao));
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    ag += __shfl_xor_sync(0xffffffffu, ag, off);
+    ac += __shfl_xor_sync(0xffffffffu, ac, off);
+    ao += __shfl_xor_sync(0xffffffffu, ao, off);
+  }
+
+  if (lane == 0) {
+    auto rbf16 = [](float v) { return __bfloat162float(__float2bfloat16_rn(v)); };
+    const float gate_raw = rbf16(ctx_g + ag);
+    const float cand_raw = rbf16(ctx_c + ac);
+    const float out_raw = rbf16(ctx_o + ao);
+    const float st_val = (step > 0) ? __bfloat162float(state_in[static_cast<int64_t>(seq) * kRank + c]) : 0.0f;
+    const float gate = rbf16(__fdiv_rn(1.0f, 1.0f + expf(-gate_raw)));
+    const float cand = rbf16(tanhf(cand_raw));
+    const float keep = rbf16(gate * st_val);
+    const float upd = rbf16(rbf16(1.0f - gate) * cand);
+    state_out[static_cast<int64_t>(seq) * kRank + c] = __float2bfloat16_rn(keep + upd);
+    latent_out[static_cast<int64_t>(seq) * kRank + c] = __float2bfloat16_rn(tanhf(out_raw));
+  }
+  ds_gemm::pdl_launch_dependents();
+}
+
+// ===========================================================================
+// CUDA PDL DSpark RMSNorm / Add+RMSNorm (H = 2304, Block = 256 -> 9 elems/thread)
+// ===========================================================================
+template <bool ADD_RESIDUAL>
+__device__ __forceinline__ void dspark_rms_norm_2304_pdl_impl(
+    const B* __restrict__ X,
+    B* __restrict__ Residual,
+    const B* __restrict__ Weight,
+    B* __restrict__ Out) {
+  constexpr int H = 2304;
+  constexpr int E = 9;
+  constexpr float kEps = 1e-6f;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int64_t row = blockIdx.x;
+
+  float wv[E];
+  float rv[E];
+#pragma unroll
+  for (int i = 0; i < E; ++i) {
+    const int d = tid + i * 256;
+    wv[i] = __bfloat162float(__ldg(Weight + d));
+    if constexpr (ADD_RESIDUAL) {
+      rv[i] = __bfloat162float(Residual[row * H + d]);
+    }
+  }
+
+  ds_gemm::pdl_wait();
+  ds_gemm::pdl_launch_dependents();
+
+  float xv[E];
+  float sum_sq = 0.0f;
+#pragma unroll
+  for (int i = 0; i < E; ++i) {
+    const int d = tid + i * 256;
+    float x = __bfloat162float(X[row * H + d]);
+    if constexpr (ADD_RESIDUAL) {
+      B xb = __float2bfloat16_rn(x + rv[i]);
+      Residual[row * H + d] = xb;
+      x = __bfloat162float(xb);
+    }
+    xv[i] = x;
+    sum_sq = fmaf(x, x, sum_sq);
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, off);
+  __shared__ float s_sq[8];
+  if (lane == 0) s_sq[warp] = sum_sq;
+  __syncthreads();
+  float tot = s_sq[lane & 7];
+#pragma unroll
+  for (int off = 4; off > 0; off >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, off);
+  const float inv_rms = rsqrtf(tot * (1.0f / static_cast<float>(H)) + kEps);
+#pragma unroll
+  for (int i = 0; i < E; ++i) {
+    const int d = tid + i * 256;
+    Out[row * H + d] = __float2bfloat16_rn(xv[i] * inv_rms * wv[i]);
+  }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void kern_dspark_rms_norm_pdl(
+    const B* __restrict__ X, const B* __restrict__ Residual, const B* __restrict__ Weight, B* __restrict__ Out) {
+  (void)Residual;
+  dspark_rms_norm_2304_pdl_impl<false>(X, nullptr, Weight, Out);
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void kern_dspark_add_rms_norm_pdl(
+    const B* __restrict__ X, B* __restrict__ Residual, const B* __restrict__ Weight, B* __restrict__ Out) {
+  dspark_rms_norm_2304_pdl_impl<true>(X, Residual, Weight, Out);
+}
+
+// Grid: [seqs * (block_size - 1), 1, 1], Block: [256, 1, 1] (H=2304, 9 elems/thread)
+extern "C" __global__ __launch_bounds__(256, 4) void kern_dspark_skip_anchor_pdl(
+    const B* __restrict__ X, B* __restrict__ Y, int block_size) {
+  constexpr int H = 2304;
+  const int num_spec = block_size - 1;
+  const int r = blockIdx.x;
+  const int seq = r / num_spec;
+  const int step = r - seq * num_spec;
+  const int64_t src = static_cast<int64_t>(seq * block_size + 1 + step) * H;
+  const int64_t dst = static_cast<int64_t>(r) * H;
+  ds_gemm::pdl_wait();
+  ds_gemm::pdl_launch_dependents();
+#pragma unroll
+  for (int i = 0; i < 9; ++i) {
+    const int d = threadIdx.x + i * 256;
+    Y[dst + d] = X[src + d];
+  }
+}
 
 // W8A16 FP8 DSpark lm_head & linear projection entry points (N_TILES=2 for M>16)
 extern "C" __global__ __launch_bounds__(256, 4) void kern_dspark_lm_head_fp8_m8_sm120(
@@ -1571,6 +2429,12 @@ extern "C" __global__ __launch_bounds__(256, 4) void kern_dspark_lm_head_fp8_m16
     const B* __restrict__ A, const uint8_t* __restrict__ W, const float* __restrict__ S,
     B* __restrict__ C, int M, int N, int K) {
   ds_gemm::run_w8a16_fp8_mma_pdl<1, false, 1, true>(A, W, S, C, M, N, K);
+}
+// lm_head only (K = 2304): A held in registers across N tiles.
+extern "C" __global__ __launch_bounds__(256, 2) void kern_dspark_lm_head_fp8_m16x_sm120(
+    const B* __restrict__ A, const uint8_t* __restrict__ W, const float* __restrict__ S,
+    B* __restrict__ C, int M, int N, int K) {
+  ds_gemm::run_w8a16_fp8_xreg_pdl(A, W, S, C, M, N, K);
 }
 extern "C" __global__ __launch_bounds__(256, 2) void kern_dspark_lm_head_fp8_m32_sm120(
     const B* __restrict__ A, const uint8_t* __restrict__ W, const float* __restrict__ S,

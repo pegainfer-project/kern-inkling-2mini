@@ -1,11 +1,11 @@
-# Declarative SM120 AOT CUDA kernel build specification for scripts/build.py.
+# Declarative AOT CUDA kernel build specification for scripts/build.py, for SM120 (sm_120a) and GB300 (sm_103a).
+# The target is INKLING_ARCH, else [toolchain].arch; a kernel with `archs` builds only for those, and pins one sha256 per arch.
 # (Runtime module pinning lives in out/inkling-2-mini/model.json & kern.toml; `kern` CLI does not read this file.)
 
 [toolchain]
 nvcc = "13.5.37"
-arch = "sm_120a"
+arch = "sm_103a"
 triton = "3.8.0"
-triton_arch = 120
 triton_warp_size = 32
 
 [upstreams.flashinfer]
@@ -20,29 +20,43 @@ license = "BSD-3-Clause"
 [flags]
 plain = ["-std=c++17", "--expt-relaxed-constexpr", "-O3", "-lineinfo"]
 strict_fp32 = ["-std=c++17", "--expt-relaxed-constexpr", "-O3", "-lineinfo", "--fmad=false"]
+fmha_sm103 = ["-std=c++17", "--expt-relaxed-constexpr", "-O3", "-lineinfo", "-DNDEBUG"]
 cutlass_sm120 = ["-std=c++20", "--expt-relaxed-constexpr", "-O3", "-lineinfo", "-DCUTLASS_ARCH_MMA_SM120_SUPPORTED=1", "-diag-suppress", "20012,177"]
+cutlass_sm100 = ["-std=c++20", "--expt-relaxed-constexpr", "-O3", "-lineinfo", "-DCUTLASS_ARCH_MMA_SM100_SUPPORTED=1", "-diag-suppress", "20012,177"]
 
 [includes]
 flashinfer = ["third_party/flashinfer/include"]
 cutlass = ["third_party/flashinfer/3rdparty/cutlass/include", "third_party/flashinfer/include"]
+fmha_sm103 = ["source", "source/fmha_sm103", "third_party/flashinfer/3rdparty/cutlass/include", "third_party/flashinfer/3rdparty/cutlass/tools/util/include"]
 
 # M1 CUDA modules
 [kernels."norm_attnres"]
-sha256 = "8a5c542c1c5de60b188b59137d6ab040a5b7d2e27c00d9d9521fafaa43ee84c1"
+sha256.sm_103a = "c691bec059e3a7c59ed6b66d9d2e3391933387a0c2e14033c5b55978a2212a1c"
+sha256.sm_120a = "684c60575585fa5c941d368b3bbc9cbe09046a9e16ca2cdea13ae30a45cf3d00"
 milestone = "M1"
 source = "source/norm_attnres.cu"
 flags = "plain"
 includes = []
 
 [kernels."loop_controller"]
-sha256 = "c4e4018d9961542dae97e1c9d2ef48ad300b51a4411b9cf4a43b2854d4b35347"
+sha256.sm_103a = "723f4cfdfd8786ce1d8f1a2698288d31a18a84481076231845e790ebcfe84cb1"
+sha256.sm_120a = "5abd141e895dccac71bf2274d623c93d5cb2f2ec6d0f93d2851fc4a187c74233"
 milestone = "M1"
 source = "source/loop_controller.cu"
 flags = "strict_fp32"
 includes = []
 
+[kernels."loop_ctrl_gemm"]
+sha256.sm_103a = "18c8e59c61f78e42422f2ff06053d0b7e42e81bcebc029137ffadb8f595897b0"
+sha256.sm_120a = "ebf198b318bd5251feb90f05bffaae04febac187a15d4432e3570bb0e8020cf6"
+milestone = "M1"
+source = "source/loop_ctrl_gemm.cu"
+flags = "plain"
+includes = []
+
 [kernels."unembed_sample"]
-sha256 = "d5241c7ca1fe5c3b7cd3d5e0ffec83de7c7b616e5dcb7551f06409e3f3d06ab9"
+sha256.sm_103a = "daa42fc7927db465761bf1c3ad4c661b9cd921b86f3382c379a7fcca5934845c"
+sha256.sm_120a = "2fd4c84ebf845134b7afdb0a008842b0f87329169c4458fda507fd2ec46a97ff"
 milestone = "M1"
 source = "source/unembed_sample.cu"
 flags = "plain"
@@ -50,71 +64,183 @@ includes = []
 
 # M2 CUDA modules
 [kernels."moe_route"]
-sha256 = "809f6627526f42ad2d6e0af7e025afc51f990f9d19977a5c50cfb7bcfe3c4250"
+sha256.sm_103a = "2729663ef7e7c69e6909328bbeee95ef72db9b33f4e36ddecebed2cedb2133a2"
+sha256.sm_120a = "a7f692f5a3bf2c328b9f5b7e086c234ce629494cbe9ef77135e97979d130c660"
 milestone = "M2"
 source = "source/moe_route.cu"
 flags = "plain"
 includes = []
 
 [kernels."moe_swiglu_quant"]
-sha256 = "8b4b6db30c4fb643cb71ba28a9552aa32f7b4348b0b580d7091cde24e6193478"
+sha256.sm_103a = "9c6de31e58ccf820cea97e65cba9fe09d486c6028177e8d850764f2a592d1cea"
+sha256.sm_120a = "96d96e4efcafe8181bbe5078eb66c309b3c98f30351c4d9f15d6ab8e56e64870"
 milestone = "M2"
 source = "source/moe_swiglu_quant.cu"
 flags = "plain"
 includes = []
 
 [kernels."moe_combine"]
-sha256 = "8ab6339dc2d13f8ff7be05c7572bd4fbd579ace8a769def6bc666b04730c9ee4"
+sha256.sm_103a = "c432ae51ff0be432f2ae525b057c53a61854ecfdea34f3d3308881d0a055d362"
+sha256.sm_120a = "7347610d53b92d386421b748a5e7dc27f91763158ba08861494aefe2b52bb955"
 milestone = "M2"
 source = "source/moe_combine.cu"
 flags = "plain"
 includes = []
 
-[kernels."moe_nvfp4_sm120"]
-sha256 = "d02c6d2d6be5fc9d023313e2b5801896226f7a76b493d63bc3d949ae2b69ad4b"
+[kernels."moe_nvfp4_sm100"]
+sha256.sm_103a = "64523efe1517e9d0de022727ad4f83edffb9527fa28b6585f522c5e04d4d2479"
 milestone = "M2"
+archs = ["sm_103a"]
+source = "source/moe_nvfp4_sm100.cu"
+flags = "cutlass_sm100"
+includes = ["cutlass"]
+
+[kernels."moe_mxfp8_sm100"]
+sha256.sm_103a = "621a3764467d9b187a41866ffeded4e547fea5e399a99ea01988db9b9556ddfa"
+milestone = "M2"
+archs = ["sm_103a"]
+source = "source/moe_mxfp8_sm100.cu"
+flags = "cutlass_sm100"
+includes = ["cutlass"]
+
+
+[kernels."moe_nvfp4_sm120"]
+sha256.sm_120a = "961e4ed8eb736e8cc5aab4574620b6e1bbedded3231efcaea9e6231f3224897b"
+milestone = "M2"
+archs = ["sm_120a"]
 source = "source/moe_nvfp4_sm120.cu"
 flags = "cutlass_sm120"
 includes = ["cutlass"]
 
 [kernels."moe_mxfp8_sm120"]
-sha256 = "73934d845aecac204ff6e6c47b8a8c9cfd3cd849ca36542b0d98a553155749e3"
+sha256.sm_120a = "82b1bea1c2e59a1108f3fee3cc5738e65905e93ba77962ec1f628f067646b60a"
 milestone = "M2"
+archs = ["sm_120a"]
 source = "source/moe_mxfp8_sm120.cu"
 flags = "cutlass_sm120"
 includes = ["cutlass"]
+[kernels."moe_tcgen05_sm103"]
+sha256.sm_103a = "770cba28ba565eb29658a7224777ed951068f0bc62b9021f0a81ce8d38655ecd"
+milestone = "M2"
+archs = ["sm_103a"]
+source = "source/moe_tcgen05_sm103.cu"
+flags = "plain"
+includes = []
 
 # M3 CUDA modules
 [kernels."sconv"]
-sha256 = "b6d6164150516639518837bba677902141d7983c33ee48271d42fcd1d58a8d40"
+sha256.sm_103a = "e9ec3ea0d491cca344ae904bc367ac39bb9dc54c39a77dda7715a5212c3ad4cf"
+sha256.sm_120a = "9e79c97c1dd2466de213c4c3f4d3d75eed15ed6153fdfb5a2cbf13ee37105b12"
 milestone = "M3"
 source = "source/sconv.cu"
 flags = "plain"
 includes = []
 
+[kernels."sconv_b10"]
+sha256.sm_103a = "bec8b275869ee1bf2b283e2bcdaff3b9ad27684876e9659fb95be24ba97d2c90"
+sha256.sm_120a = "242ce619f120728b5f51206f4cf67b38cb5c76adea9b954c973f8ae0e231ccb2"
+milestone = "M3"
+source = "source/sconv.cu"
+flags = "plain"
+includes = []
+defines = { DSPARK_BLOCK = 10 }
+
+[kernels."sconv_b12"]
+sha256.sm_103a = "53b6358d0a8354a304493c55c38019afb20f48c6855ef23d4a32df4dca0801ad"
+sha256.sm_120a = "aa1315ec2a09e7bb12e765afe69e389455756f2b875ccec7242f4ddfaddf9f36"
+milestone = "M3"
+source = "source/sconv.cu"
+flags = "plain"
+includes = []
+defines = { DSPARK_BLOCK = 12 }
+
+[kernels."sconv_b16"]
+sha256.sm_103a = "1dd8887cc2f7b4d84ed7f969c2eaeff388c6cfb0a6a40f374a0b23bf94f935a4"
+sha256.sm_120a = "51be8310c252c077913b8c441299579f0f369d57e05383f1a9f2e2223249ab8f"
+milestone = "M3"
+source = "source/sconv.cu"
+flags = "plain"
+includes = []
+defines = { DSPARK_BLOCK = 16 }
+
 [kernels."attn_prologue"]
-sha256 = "5b988f5e30c0728124bbeebc5fef3b0721ad48ee2f8ff07094d55a7c7891809b"
+sha256.sm_103a = "89978ce88c9dea946cb239831ea643591d9428f5296a91d836bae1257ecad31f"
+sha256.sm_120a = "22b74280f9f3503fde7d513ddcd676258158500fbe5ceb606d0153ca12daff5c"
 milestone = "M3"
 source = "source/attn_prologue.cu"
 flags = "plain"
 includes = []
 
+[kernels."attn_prologue_b10"]
+sha256.sm_103a = "9386899186639e12434f546ccafc539414590a8f3295ade37cf04d3febc4ca1a"
+sha256.sm_120a = "70e5aaff6795ef36a4cafe464c7558414b7de9b6cfd98ae4ad57ec1bc7473352"
+milestone = "M3"
+source = "source/attn_prologue.cu"
+flags = "plain"
+includes = []
+defines = { DSPARK_BLOCK = 10 }
+
+[kernels."attn_prologue_b12"]
+sha256.sm_103a = "66dc7ccb09ecbfb4563d91edd6b89cb70775ede8d5f5e1485e46799fd1f718c1"
+sha256.sm_120a = "cc1da12f4779838b2661fe7afc5b4729fd8b8f2ce378ffe3eefa85b3b50ef927"
+milestone = "M3"
+source = "source/attn_prologue.cu"
+flags = "plain"
+includes = []
+defines = { DSPARK_BLOCK = 12 }
+
+[kernels."attn_prologue_b16"]
+sha256.sm_103a = "7a493d493681451d352cfa83dbaed8e74a8f9df377ffbc0b3079d860ba660836"
+sha256.sm_120a = "ca59895cd33c2d2ffa2228510e321c37457600618935451cf07fe0d0c2a89e39"
+milestone = "M3"
+source = "source/attn_prologue.cu"
+flags = "plain"
+includes = []
+defines = { DSPARK_BLOCK = 16 }
+
 [kernels."rel_attn_sm120"]
-sha256 = "38c8c3fa0bfa864c508107e48740a1d0c7bbf17c4ade55ade9217466d1d72578"
+sha256.sm_103a = "0a26ffdb0aa7d117212fb74159e84f8dcc13c7f24b1e1eefdf11e35570b464f4"
+sha256.sm_120a = "20303351e3178ce4def314851a7cf4d661db5fccf83e5d6bc5d4a5c7218dcb06"
 milestone = "M3"
 source = "source/rel_attn_sm120.cu"
 flags = "plain"
 includes = []
 
 [kernels."rel_verify_sm120"]
-sha256 = "940308c8948ae4754bb6cb74f8467a69791f6ffee677fa2d3a5f9f54992f6b50"
+sha256.sm_103a = "d4a65118156a80cad8b3a0c1e333796cfd8281f6ece7021c2b4a2d4207195785"
+sha256.sm_120a = "6f3d3e7ea6ac70f1d661dc72b608c72de1451e47c76540cce36941f5e086bc69"
 milestone = "M3"
 source = "source/rel_verify_sm120.cu"
 flags = "plain"
 includes = []
 
+[kernels."rel_verify_tcgen05_sm103"]
+sha256.sm_103a = "1c0d61d0b322b2aa313957d4ca816028ca336c4a2069ddae42a090e5c1e9b15d"
+milestone = "M3"
+archs = ["sm_103a"]
+source = "source/rel_verify_tcgen05_sm103.cu"
+flags = "plain"
+includes = []
+
+[kernels."rel_attn_full_sm103"]
+sha256.sm_103a = "63ff3f5549dc26eb4477a7f2c24a0744d37e03831309e88eb5678bb69c051168"
+milestone = "M3"
+archs = ["sm_103a"]
+source = "source/rel_attn_full_sm103.cu"
+flags = "plain"
+includes = []
+
+[kernels."bulk_attn_sm103"]
+sha256.sm_103a = "802c344bf46496246bd2ebfef91b7123f6b682213f338511ee541981e48910de"
+milestone = "M3"
+archs = ["sm_103a"]
+source = "source/bulk_attn_sm103.cu"
+flags = "fmha_sm103"
+includes = ["fmha_sm103"]
+
 [kernels."bf16_gemv_sm120"]
-sha256 = "56b24959179f41ac994e1b5eae750f98a36c1a70cc1551bc84f00367ca895957"
+sha256.sm_103a = "71c995e55773e307bb61488e4a8bfe0bfb0127b2a833eca3a0965ba9aebba49e"
+sha256.sm_120a = "ef32bee204f118789c049b1db68ec1058c6675d7828cf49a234ec96cfc32b361"
 milestone = "M3"
 source = "source/bf16_gemv_sm120.cu"
 flags = "plain"
@@ -122,49 +248,91 @@ includes = []
 
 # M4 CUDA modules
 [kernels."dspark_derive"]
-sha256 = "12c66f059fa4d0bdd4bd26d0a9eb213fb2bdfdb94efc35c318e9146d5d30261f"
+sha256.sm_103a = "d8d7aa0ddcab43ee9d693cabcd1cc5e896f0c31a7d62e5e68886a4961f0678bb"
+sha256.sm_120a = "87d23f0094171e273f7b7766624923205069e7bafc1115b594ecc628305a4d9d"
 milestone = "M4"
 source = "source/dspark_derive.cu"
 flags = "plain"
 includes = []
 
 [kernels."spec_state_commit"]
-sha256 = "72f2d1cad76486542f31b2ac359a618be201a094c9547e904afd91cc59c42636"
+sha256.sm_103a = "63d1653ee24c15b558d84507dd5145ba5f4868a0d3081edc2be4f35a50784faf"
+sha256.sm_120a = "f85a9fa8de1745f77baa9f5b0ac22d782bc7111a1ab6127ccfc50f1accd336b8"
 milestone = "M4"
 source = "source/spec_state_commit.cu"
 flags = "plain"
 includes = []
 
 [kernels."spec_round"]
-sha256 = "94b5a1e774453ede5042eea08621b8d8fa38038373ac8b25d3db40d6da320f84"
+sha256.sm_103a = "dc7f90f5db8e8464bc3f7382373aa715e4548de299ade42b22618e372837eb3c"
+sha256.sm_120a = "7f300cab805c45a3b86a500cd85c9a907cc8b314ffbf4eaccc8b5e86b00efb6e"
 milestone = "M4"
 source = "source/spec_round.cu"
 flags = "plain"
 includes = []
 
+[kernels."spec_round_b10"]
+sha256.sm_103a = "a06f2e0220168e987cb876aa5d813fef8d6a227061b0fd5b4f90b4057d2f05f4"
+sha256.sm_120a = "8467ba20ae4660ebd1e929b2a50deb57b88572bbeac836e2c0d1f89de9a8f1dd"
+milestone = "M4"
+source = "source/spec_round.cu"
+flags = "plain"
+includes = []
+defines = { DSPARK_BLOCK = 10 }
+
+[kernels."spec_round_b12"]
+sha256.sm_103a = "4d9026c8344a72acb904a23fc448458c99777a5de22e6d76920a34a2fca3a260"
+sha256.sm_120a = "8cdac389275a0eb766adc7e7f40cd0b8b3090af348eedb9cefe3b8d7f277ef1c"
+milestone = "M4"
+source = "source/spec_round.cu"
+flags = "plain"
+includes = []
+defines = { DSPARK_BLOCK = 12 }
+
+[kernels."spec_round_b16"]
+sha256.sm_103a = "441a7a26a8f55196b93122fe47f488a24a93a68e2d2996ef9affe98e194d6ee3"
+sha256.sm_120a = "198ff4d6301cfc1b74f0f34db0b71f517502ad56ac2694e4d66f21e394a9411a"
+milestone = "M4"
+source = "source/spec_round.cu"
+flags = "plain"
+includes = []
+defines = { DSPARK_BLOCK = 16 }
+
 [kernels."spec_markov_rows"]
-sha256 = "70e19f9202eab810da84b90f9d74c13a62051d5622fd2c123950292d2d4805c8"
+sha256.sm_103a = "949b52009a2f840f0d672576761bba910b12208ba9a7c18c32cca4386f5cf512"
+sha256.sm_120a = "a9bcc1fa61d6979d8121caefb3d2481c79b1afab2f57986d0b9b4cd9634dc45d"
 milestone = "M4"
 source = "source/markov_rows.cu"
 flags = "plain"
 includes = []
 
 [kernels."spec_argmax"]
-sha256 = "f81a954c23d43d47c83a281549c2e9173c2a18b5eafc278d75f3ad4b9f47d3a7"
+sha256.sm_103a = "d98b812d0db5a468bfc06a15e25883dab5048eb0310728c51eb43a271d8e0714"
+sha256.sm_120a = "6e07f416a1f60d283d51b92c0733a8197ef7a4c291499621f7c430bf099836df"
 milestone = "M4"
 source = "source/spec_argmax.cu"
 flags = "plain"
 includes = []
 
 [kernels."spec_sampling"]
-sha256 = "f239c59142cfb568fe6ee4b789e5f24ab1d9582c1ee714886c2f605081cd3961"
+sha256.sm_103a = "8093b1e356a025d60b1cd54322d1af4a792c831b51744ffd90064cfe862542cd"
+sha256.sm_120a = "dc8eccc12a7a8228277b3de5f0cb50fdd945dabe6f4fbfe5252d1f546f26c537"
 milestone = "M4"
 source = "source/sampling.cu"
 flags = "plain"
 includes = ["flashinfer"]
 
+[kernels."teacher_topk"]
+sha256.sm_120a = "1a0a09fc9d6404b8bca379f5cbbc2d967da85fc4479d9ca69de700578047c3ce"
+sha256.sm_103a = "b31f4c47a3c57889e404a99040417bc8081ca79fe1ff072c7b67c3f235ee55a6"
+milestone = "M4"
+source = "source/teacher_topk.cu"
+flags = "plain"
+includes = []
+
 [kernels."spec_sample_glue"]
-sha256 = "0e66c8697f8c172ac5adfc343f3f58690c88454c1994dd06e125b555bf9f4a8f"
+sha256.sm_103a = "ba82b6074039a5d6eb9d88f60d2071c01d772b716c70deae66c437aa9e8975e9"
+sha256.sm_120a = "d7c247b99f4d2c7337fdfdc28e5887ba4a2c515a1306d64c4f9158668df5e985"
 milestone = "M4"
 source = "source/sample_glue.cu"
 flags = "plain"

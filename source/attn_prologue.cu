@@ -11,6 +11,8 @@
 #include <cuda_bf16.h>
 #include <cstdint>
 
+#include "spec_rows.cuh"
+
 using bf16 = __nv_bfloat16;
 
 constexpr int kPrologueThreads = 256;
@@ -413,7 +415,7 @@ __device__ __forceinline__ void quant_kv_4(
 }
 
 // ---------------------------------------------------------------------------
-// 1. Full Attention Prologue (Prefill: rows_per_seq=0, Decode/Verify: rows_per_seq=1 or 8)
+// 1. Full Attention Prologue (Prefill: rows_per_seq=0, Decode/Verify: rows_per_seq=1 or the block size)
 // Grid: [tokens, 6, 1], Block: [256, 1, 1]
 // ---------------------------------------------------------------------------
 extern "C" __global__ void __launch_bounds__(kPrologueThreads) kern_attn_prologue_full_prefill(
@@ -668,7 +670,7 @@ extern "C" __global__ void __launch_bounds__(kPrologueThreads) kern_attn_prologu
   const int row = blockIdx.x;
   const int part = blockIdx.y;
   const int t = threadIdx.x;
-  const int seq = row >> 3;
+  const int seq = SPEC_SEQ_OF(row);
   const int line = lines[seq];
   const bool row_valid = (valid[row] != 0) && (line > 0);
 
@@ -754,9 +756,9 @@ extern "C" __global__ void __launch_bounds__(256) kern_spec_swa_commit_all(
 
   const int line = lines[seq];
   int nacc = accepted[seq];
-  const int vflag = valid[seq << 3];
+  const int vflag = valid[SPEC_FIRST_ROW(seq)];
   if (line <= 0 || nacc <= 0 || vflag == 0) return;
-  if (nacc > 8) nacc = 8;
+  if (nacc > kSpecRows) nacc = kSpecRows;
 
   char* visit_base = static_cast<char*>(seq_state)
       + (int64_t)line * kSeqStateBytes
@@ -764,13 +766,13 @@ extern "C" __global__ void __launch_bounds__(256) kern_spec_swa_commit_all(
       + (int64_t)swa_idx * kSwaVisitBytes
       + (int64_t)h * kSwaHeadRingBytes
       + lane * 4;
-  const int64_t slice_base = (int64_t)swa_idx * max_seqs * 8 * (kKvHeads * kHeadDim);
+  const int64_t slice_base = (int64_t)swa_idx * max_seqs * kSpecRows * (kKvHeads * kHeadDim);
 
   asm volatile("griddepcontrol.wait;" ::: "memory");
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 
   for (int j = 0; j < nacc; ++j) {
-    const int row = (seq << 3) + j;
+    const int row = SPEC_FIRST_ROW(seq) + j;
     const int64_t pos = positions[row];
     if (pos < 0) continue;
     const int ring_pos = static_cast<int>(pos & 1023LL);

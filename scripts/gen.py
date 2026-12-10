@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import json
+import math
 import os
 import shutil
 import sys
@@ -17,18 +19,21 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import attn_manifest  # noqa: E402
+from arch import SHARED_MEM, SMS  # noqa: E402
 import dspark_manifest  # noqa: E402
 import loop_manifest  # noqa: E402
 import moe_manifest  # noqa: E402
+from arch import BUILD_DIR  # noqa: E402
 
 DEFAULT_CHECKPOINT = Path(os.environ.get("KERN_WEIGHTS", ROOT.parent / "weights" / "Inkling-2-Mini"))
-DEFAULT_KERNELS = ROOT / "build" / "sm_120"
+DEFAULT_KERNELS = BUILD_DIR
 DEFAULT_OUT = ROOT / "out" / "inkling-2-mini"
 DEFAULT_KV_SCALES = ROOT / "results" / "kv-scales.json"
 
 H = loop_manifest.H  # 2304
 VOCAB = loop_manifest.VOCAB  # 201024
 UNPADDED_VOCAB = loop_manifest.UNPADDED_VOCAB  # 200058
+TOPK_CAP = 256  # kCap in source/teacher_topk.cu
 EPS = loop_manifest.EPS  # 1e-6
 
 
@@ -131,10 +136,15 @@ def build_manifest(
     page_columns: int = 16385,
     dspark_k_scale: float = 1.0,
     dspark_v_scale: float = 1.0,
-    sms: int = 110,
-    shared_mem: int = 101376,
+    sms: int = SMS,
+    shared_mem: int = SHARED_MEM,
+    tc_bulk_keys: int = attn_manifest.TC_BULK_KEYS,
+    teacher_k: int = 0,
+    block_size: int = dspark_manifest.DSPARK_BLOCK_SIZE,
+    rs_verify: bool = True,
+    max_rows: int = 0,
 ) -> dict[str, Any]:
-    max_tokens = max(chunk, max_seqs * 8)
+    max_tokens = max(chunk, max_seqs * max(block_size, max_rows))
     target_sm = {"sms": sms}
     sampling_target = {"sms": sms, "shared_mem": shared_mem}
 
@@ -161,7 +171,7 @@ def build_manifest(
     # 1. Register modules
     loop_manifest.register_modules(modules, kernels_dir)
     moe_meta = moe_manifest.register_modules(modules, kernels_dir)
-    dsl = attn_manifest.register_modules(modules, kernels_dir)
+    dsl = attn_manifest.register_modules(modules, kernels_dir, block_size=block_size)
 
     # 2. Register states
     attn_manifest.register_states(states)
@@ -186,6 +196,7 @@ def build_manifest(
         chunk=chunk,
         context=context,
         page_columns=page_columns,
+        block_size=block_size,
     )
 
     buffers["token_ids"] = {
@@ -228,6 +239,11 @@ def build_manifest(
         dsl,
         max_seqs=max_seqs,
         page_columns=page_columns,
+        max_tokens=max_tokens,
+        context=context,
+        tc_bulk_keys=tc_bulk_keys,
+        block_size=block_size,
+        sms=sms,
     )
 
     layout = dspark_manifest.DsparkTargetLayout(
@@ -247,6 +263,8 @@ def build_manifest(
         valid_buf="valid",
         dspark_k_scale=dspark_k_scale,
         dspark_v_scale=dspark_v_scale,
+        block_size=block_size,
+        rs_verify=rs_verify,
     )
     loaded = dspark_manifest.register_ops(
         m,
@@ -365,7 +383,7 @@ def build_manifest(
                 calls.append(
                     {
                         "label": f"v{v}.qrgskv_proj",
-                        "op": "m3_gemm_bf16",
+                        "op": "m3_gemm_bf16_qrgskv",
                         "args": [x_q, _b(w_qrgs_name), _b("attn.qrgskv"), {"var": t_var}, _i32(8600), _i32(H)],
                     }
                 )
@@ -382,7 +400,7 @@ def build_manifest(
                     [
                         {
                             "label": f"v{v}.qrgs_proj",
-                            "op": "m3_gemm_bf16",
+                            "op": "m3_gemm_bf16_qrgs",
                             "args": [x_q, _b(w_qrgs_name, 0), _b("attn.qrgskv"), {"var": t_var}, _i32(6552), _i32(H)],
                         },
                         {
@@ -417,6 +435,7 @@ def build_manifest(
                 stride_k=kv_stride,
                 stride_v=kv_stride,
                 max_seqs=max_seqs,
+                block_size=block_size,
             )
 
             ks_v, vs_v = scales[v]
@@ -439,12 +458,13 @@ def build_manifest(
                 stride_gate=stride_gate,
                 stride_sink=stride_sink,
                 max_seqs=max_seqs,
+                block_size=block_size,
             )
 
             calls.append(
                 {
                     "label": f"v{v}.o_proj",
-                    "op": "m3_gemm_bf16",
+                    "op": "m3_gemm_bf16_oproj",
                     "args": [_b("attn.out"), _b(f"{pfx}.attn.wo_ud.weight"), _b("attn.proj"), {"var": t_var}, _i32(H), _i32(3072)],
                 }
             )
@@ -456,9 +476,11 @@ def build_manifest(
                 _b("attn.proj"),
                 _b("attn_out"),
                 max_seqs=max_seqs,
+                block_size=block_size,
             )
 
             calls.extend(pre_mlp)
+            fuse_combine_sconv = (mode == "round")
             calls.extend(
                 moe_manifest.emit_moe_layer_calls(
                     mode,
@@ -467,6 +489,7 @@ def build_manifest(
                     layer_weights,
                     "x_mlp",
                     "moe_out",
+                    skip_combine=fuse_combine_sconv,
                 )
             )
             attn_manifest.emit_sconv_mlp(
@@ -479,6 +502,8 @@ def build_manifest(
                 _b("attn_out"),
                 _b("partial"),
                 max_seqs=max_seqs,
+                block_size=block_size,
+                fused_moe=(_b("moe.w2_out_bf16"), _b("moe.src2dst")) if fuse_combine_sconv else None,
             )
             if v == 5:
                 calls.append(post_mlp[-1])
@@ -501,19 +526,22 @@ def build_manifest(
         ],
     }
 
-    # 7. Prefill program (groups=1, rows=tokens)
-    _, pre_tail = dspark_manifest.emit_prefill_capture(m, layout, taps_buf="aux_hidden")
-    pre_calls = build_target_body("prefill")
-    pre_calls.extend(
-        loop_manifest.emit_post_loop_calls(
-            max_tokens,
-            mode="prefill",
-            capture_aux=True,
-            aux_buf="aux_hidden",
-            sampling_hook=[sample_call],
+    # 7. Prefill program (groups=1, rows=tokens); a teacher bundle's prefill is the teacher forward
+    if teacher_k:
+        pre_calls = build_target_body("prefill") + emit_teacher_calls(m, kernels_dir, max_tokens, teacher_k)
+    else:
+        _, pre_tail = dspark_manifest.emit_prefill_capture(m, layout, taps_buf="aux_hidden")
+        pre_calls = build_target_body("prefill")
+        pre_calls.extend(
+            loop_manifest.emit_post_loop_calls(
+                max_tokens,
+                mode="prefill",
+                capture_aux=True,
+                aux_buf="aux_hidden",
+                sampling_hook=[sample_call],
+            )
         )
-    )
-    pre_calls.extend(pre_tail)
+        pre_calls.extend(pre_tail)
     m["programs"]["prefill"] = {"batch": {"groups": 1, "rows": "tokens"}, "calls": pre_calls}
 
     # 8. Decode program (groups=max_seqs, rows=1, graph=true)
@@ -531,7 +559,7 @@ def build_manifest(
     dec_calls.extend(dec_tail)
     m["programs"]["decode"] = {"batch": {"groups": max_seqs, "rows": 1}, "graph": True, "calls": dec_calls}
 
-    # 9. Round program (groups=max_seqs, rows=8, graph=true)
+    # 9. Round program (groups=max_seqs, rows=block_size, graph=true)
     verify_calls = build_target_body("round")
     verify_calls.extend(
         [
@@ -578,6 +606,96 @@ def build_manifest(
     )
 
     return attn_manifest.prune_unused(m)
+
+
+def emit_teacher_calls(m: dict[str, Any], kernels_dir: Path, max_tokens: int, k: int) -> list[dict[str, Any]]:
+    """Every row of a prefill chunk as a distillation target: the four taps in `aux_hidden` and the
+    full-vocab top-`k` of the sampling distribution (softcap, padded vocab masked, T=1) as
+    `t.ids` / `t.logp` (log-softmax) / `t.mass` (probability the k ids cover)."""
+    if not 1 <= k <= TOPK_CAP:
+        raise ValueError(f"--teacher {k}: teacher_topk takes 1..={TOPK_CAP}")
+    if VOCAB % 4:
+        raise ValueError(f"vocab {VOCAB}: teacher_topk reads float4 rows")
+    loop_manifest.register_modules(m["modules"], kernels_dir, ("teacher_topk",))
+    m["buffers"].update(
+        {
+            "t.logits": {"dtype": "f32", "shape": ["tokens", VOCAB], "kind": "workspace"},
+            "t.ids": {"dtype": "i32", "shape": ["tokens", k], "kind": "output"},
+            "t.logp": {"dtype": "f32", "shape": ["tokens", k], "kind": "output"},
+            "t.mass": {"dtype": "f32", "shape": ["tokens"], "kind": "output"},
+        }
+    )
+    m["buffers"]["aux_hidden"]["kind"] = "output"
+    rows = {"var": "tokens"}
+
+    def launch(module: str, entry: str, params: list[str], grid: list[Any], block: int) -> dict[str, Any]:
+        return {
+            "params": params,
+            "impl": {
+                "launches": [
+                    {
+                        "module": module,
+                        "entry": entry,
+                        "params": params,
+                        "grid": grid,
+                        "block": [block, 1, 1],
+                        "args": [{"param": j} for j in range(len(params))],
+                    }
+                ]
+            },
+        }
+
+    m["ops"]["teacher_softcap_mask_f32"] = launch(
+        "unembed_sample",
+        "kern_softcap_tanh_mask_f32",
+        ["inout buffer<f32>", "i32", "i32", "i32", "f32"],
+        ["tokens", -(-VOCAB // 1024), 1],
+        256,
+    )
+    m["ops"]["teacher_topk_f32"] = launch(
+        "teacher_topk",
+        "kern_teacher_topk_f32",
+        ["in buffer<f32>", "out buffer<i32>", "out buffer<f32>", "out buffer<f32>", "i32", "i32", "i32"],
+        ["tokens", 1, 1],
+        1024,
+    )
+    return [
+        {
+            "label": "final_attn_res_norm",
+            "op": "attn_res_norm_bf16",
+            "args": [
+                _b("stack"),
+                _b("partial"),
+                _b("c.output_q"),
+                _b("w.final_norm"),
+                _b("final_h"),
+                _i64(max_tokens * H),
+                _i64(max_tokens * H),
+                rows,
+                _i32(H),
+                _i32(4),
+                _i32(1),
+                _f32(EPS),
+                _f32(EPS),
+            ],
+        },
+        {"label": "v48.aux_tap_3", "op": "tap_bf16", "args": [_b("final_h"), _b("aux_hidden"), rows, _i32(H), _i32(4), _i32(3)]},
+        {
+            "label": "teacher.unembed",
+            "op": "unembed_f32",
+            "args": [_b("final_h"), _b("w.unembed"), _b("t.logits"), rows, _i32(VOCAB), _i32(H)],
+        },
+        {
+            "label": "teacher.softcap_mask",
+            "op": "teacher_softcap_mask_f32",
+            "args": [_b("t.logits"), rows, _i32(VOCAB), _i32(UNPADDED_VOCAB), _f32(loop_manifest.SOFTCAP)],
+        },
+        {
+            "label": "teacher.topk",
+            "op": "teacher_topk_f32",
+            "args": [_b("t.logits"), _b("t.ids"), _b("t.logp"), _b("t.mass"), rows, _i32(VOCAB), _i32(k)],
+        },
+    ]
 
 
 def _write_weights_overlay(
@@ -667,6 +785,150 @@ def write_bundle(
     (out_dir / "kern.toml").write_text("\n".join(toml_lines))
 
 
+def with_round(wide: dict[str, Any], narrow: dict[str, Any], rows: int) -> dict[str, Any]:
+    """`wide` plus `narrow`'s round as program `round_b{rows}`: one bundle a server steps with either.
+
+    Both are built for the same `tokens` bound, so everything but the round matches. The narrow round
+    gets its own `tokens` output and its own copy of every op that differs; its workspaces live in
+    the wide round's (no larger, same dtype), and both write the one `count` output.
+    """
+    suf = f"_b{rows}"
+    for k in ("schema_version", "model", "chat", "vars", "states"):
+        if wide[k] != narrow[k]:
+            raise ValueError(f"`{k}` differs between the rounds' manifests")
+    for p in ("derive", "prefill", "decode"):
+        if wide["programs"][p] != narrow["programs"][p]:
+            raise ValueError(f"program `{p}` differs between the rounds' manifests")
+    clash = {k for k in narrow["modules"] if k in wide["modules"] and narrow["modules"][k] != wide["modules"][k]}
+    if clash:
+        raise ValueError(f"modules {sorted(clash)} differ between the rounds' manifests")
+
+    def buffer_name(name: str, b: dict[str, Any]) -> str:
+        w = wide["buffers"][name]
+        if b == w or b.get("fill") == "count":
+            return name
+        if b.get("fill") == "tokens":
+            return name + suf
+        if b["kind"] != "workspace" or b["dtype"] != w["dtype"] or len(b["shape"]) != len(w["shape"]):
+            raise ValueError(f"buffer `{name}` differs between the rounds' manifests: {b} vs {w}")
+        if not all(x == y or isinstance(x, int) and isinstance(y, int) and x <= y for x, y in zip(b["shape"], w["shape"])):
+            raise ValueError(f"buffer `{name}` of the narrow round does not fit the wide one's: {b} vs {w}")
+        return name
+
+    bufs = {n: buffer_name(n, b) for n, b in narrow["buffers"].items()}
+    ops = {n: n if o == wide["ops"].get(n) else n + suf for n, o in narrow["ops"].items()}
+
+    def arg(a: Any) -> Any:
+        return {**a, "buf": bufs[a["buf"]]} if isinstance(a, dict) and "buf" in a else a
+
+    round_ = narrow["programs"]["round"]
+    return {
+        **wide,
+        "modules": {**wide["modules"], **narrow["modules"]},
+        "buffers": {
+            **wide["buffers"],
+            **{bufs[n]: b for n, b in narrow["buffers"].items() if bufs[n] != n},
+        },
+        "ops": {**wide["ops"], **{ops[n]: o for n, o in narrow["ops"].items() if ops[n] != n}},
+        "programs": {
+            **wide["programs"],
+            f"round{suf}": {
+                **round_,
+                "calls": [{**c, "op": ops[c["op"]], "args": [arg(a) for a in c["args"]]} for c in round_["calls"]],
+            },
+        },
+    }
+
+
+def with_branch(m: dict[str, Any], rows: int, threshold: float) -> dict[str, Any]:
+    """`m`'s wide round as one round that picks its width in the graph, for one sequence.
+
+    The drafter runs at the wide round's rows through the narrow round's last draft; a kernel then sets
+    `d.wide` when the product of those drafts' max q at T = 1 reaches `threshold`. Set, the round drafts on and
+    verifies wide; unset, it verifies the narrow round's rows with the narrow round's calls, which see
+    `tokens` and `lengths` at the narrow width. One sequence keeps both rounds' per-sequence rows at
+    the same offsets.
+    """
+    first = rows - 1
+    wide, narrow = m["programs"]["round"], m["programs"][f"round_b{rows}"]
+    label = lambda calls: [c.get("label") for c in calls]
+    ws = label(wide["calls"]).index(f"markov.s{first}.step")
+    ns = label(narrow["calls"]).index(f"markov.s{first - 1}.fold_sample") + 1
+    if label(wide["calls"])[:ws] != label(narrow["calls"])[:ns]:
+        raise ValueError("the rounds' drafters differ before the narrow round's last draft")
+    sided = [c.get("label") for c in wide["calls"][ws:] + narrow["calls"][ns:] if c.get("lane") or c.get("after")]
+    if sided:
+        raise ValueError(f"a branch runs on lane 0 alone; {sided[:3]} use lanes")
+    fold = "dspark_markov_fold_fp8_rs_sample"
+    op = m["ops"][fold]
+    *partials, final = op["impl"]["launches"]
+    lqmax, ps1 = len(op["params"]), len(op["params"]) + 1
+    samples_q = [
+        {
+            **sample,
+            "entry": sample["entry"].replace("_partial", "_qmax_partial", 1),
+            "params": sample["params"][:14] + ["out buffer<f32>"] + sample["params"][14:],
+            "args": sample["args"][:14] + [{"param": ps1}] + sample["args"][14:],
+        }
+        for sample in partials
+    ]
+    final_q = {
+        **final,
+        "entry": "kern_markov_rs_sample_final_qmax_pdl",
+        "params": final["params"][:10] + ["out buffer<f32>", "in buffer<f32>"] + final["params"][10:],
+        "args": final["args"][:10] + [{"param": lqmax}, {"param": ps1}] + final["args"][10:],
+    }
+    ops = {
+        f"{fold}_qmax": {"params": op["params"] + ["out buffer<f32>"] * 2, "impl": {"launches": [*samples_q, final_q]}},
+        "dspark_decide": {
+            "params": ["in buffer<f32>", "in buffer<i32>", "out buffer<i32>", "out buffer<i32>", "i32", "i32", "i32", "f32", "i32"],
+            "impl": {"launches": [{"module": final["module"], "entry": "kern_dspark_decide_pdl", "grid": [1, 1, 1], "block": [32, 1, 1], "pdl": True}]},
+        },
+    }
+    buffers = {
+        "d.rs.lqmax": m["buffers"]["d.rs.logq"],
+        "d.rs.ps1": m["buffers"]["d.rs.ps"],
+        "d.lengths_narrow": {k: v for k, v in m["buffers"]["lengths"].items() if k != "fill"} | {"kind": "workspace"},
+        "d.wide": {"dtype": "i32", "shape": [1], "kind": "workspace"},
+    }
+    steps = next(c for c in wide["calls"] if c["op"] == fold)["args"][-1]["i32"]
+    head = [
+        {**c, "op": f"{fold}_qmax", "args": c["args"] + [{"buf": "d.rs.lqmax"}, {"buf": "d.rs.ps1"}]} if c["op"] == fold else c
+        for c in wide["calls"][:ws]
+    ]
+    decide = {
+        "label": "dspark.decide",
+        "op": "dspark_decide",
+        "args": [
+            {"buf": "d.rs.lqmax"}, {"buf": "lengths"}, {"buf": "d.lengths_narrow"}, {"buf": "d.wide"},
+            {"var": "seqs"}, {"i32": steps}, {"i32": first}, {"f32": math.log(threshold)},
+            {"i32": wide["batch"]["rows"] - rows},
+        ],
+    }
+    renamed = {"lengths": "d.lengths_narrow", f"verify_tokens_b{rows}": "verify_tokens"}
+    arg = lambda a: {**a, "buf": renamed.get(a["buf"], a["buf"])} if "buf" in a else a
+    on = lambda set_: {"flag": "d.wide", "set": set_}
+    return {
+        **m,
+        "buffers": {**m["buffers"], **buffers},
+        "ops": {**m["ops"], **ops},
+        "programs": {
+            **m["programs"],
+            "round": {
+                **wide,
+                "batch": {**wide["batch"], "groups": 1},
+                "calls": head
+                + [decide]
+                + [{**c, "on": on(True)} for c in wide["calls"][ws:]]
+                + [
+                    {**c, "args": [arg(a) for a in c["args"]], "vars": {"tokens": {"mul": ["seqs", rows]}}, "on": on(False)}
+                    for c in narrow["calls"][ns:]
+                ],
+            },
+        },
+    }
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
@@ -679,8 +941,37 @@ def main() -> None:
     ap.add_argument("--page-columns", type=int, default=16385)
     ap.add_argument("--dspark-k-scale", type=float, default=1.0)
     ap.add_argument("--dspark-v-scale", type=float, default=1.0)
-    ap.add_argument("--sms", type=int, default=110)
-    ap.add_argument("--shared-mem", type=int, default=101376)
+    ap.add_argument("--sms", type=int, default=SMS)
+    ap.add_argument("--shared-mem", type=int, default=SHARED_MEM)
+    ap.add_argument(
+        "--tc-bulk-keys", type=int, default=attn_manifest.TC_BULK_KEYS,
+        help="SM103 prefill: bulk keys the dense tcgen05 scratch holds (multiple of 128); chunks beyond it "
+        "fall back to the mma.sync bulk kernel",
+    )
+    ap.add_argument(
+        "--teacher", type=int, default=0, metavar="K",
+        help="teacher bundle for draft distillation: prefill emits every row's taps and full-vocab top-K",
+    )
+    ap.add_argument(
+        "--block-size", type=int, default=dspark_manifest.DSPARK_BLOCK_SIZE,
+        choices=dspark_manifest.DSPARK_BLOCK_SIZES,
+        help="DSpark round rows per sequence (anchor + drafts); non-8 sizes need the `_b{n}` / `_q{n}` kernel builds",
+    )
+    ap.add_argument(
+        "--narrow", type=int, choices=dspark_manifest.DSPARK_BLOCK_SIZES, metavar="N",
+        help="also a round of N rows (program `round_bN`) next to the `--block-size` one, for a server that "
+        "widens a sequence's rounds while they go well (kern-serve --rows N --widen <block-size>)",
+    )
+    ap.add_argument(
+        "--branch", type=float, metavar="P",
+        help="make the wide round decide in its graph, for one sequence: verify wide when the product of the "
+        "narrow round's drafts' max q reaches P, else verify the narrow round's rows",
+    )
+    ap.add_argument(
+        "--verify", choices=("rs", "match"), default="rs",
+        help="round acceptance: rejection sampling (drafter samples from q, accept min(1, p/q), residual redraw) "
+        "or exact match of greedy drafts against target samples",
+    )
     args = ap.parse_args()
 
     kernels_dir = args.kernels if args.kernels.is_absolute() else ROOT / args.kernels
@@ -688,7 +979,12 @@ def main() -> None:
     kv_path = args.kv_scales if args.kv_scales.is_absolute() else ROOT / args.kv_scales
 
     kv_scales = _load_kv_scales(kv_path)
-    manifest = build_manifest(
+    if args.branch is not None and args.narrow is None:
+        ap.error("--branch picks between the round and the --narrow one")
+    if args.narrow is not None and args.narrow >= args.block_size:
+        ap.error(f"--narrow {args.narrow}: the narrow round must be narrower than --block-size {args.block_size}")
+    build = functools.partial(
+        build_manifest,
         kernels_dir,
         kv_scales,
         max_seqs=args.max_seqs,
@@ -699,8 +995,24 @@ def main() -> None:
         dspark_v_scale=args.dspark_v_scale,
         sms=args.sms,
         shared_mem=args.shared_mem,
+        tc_bulk_keys=args.tc_bulk_keys,
+        teacher_k=args.teacher,
+        rs_verify=args.verify == "rs",
+        max_rows=args.block_size,
     )
+    manifest = build(block_size=args.block_size)
+    if args.narrow is not None:
+        manifest = with_round(manifest, build(block_size=args.narrow), args.narrow)
+        if args.branch is not None:
+            manifest = with_branch(manifest, args.narrow, args.branch)
     write_bundle(manifest, kernels_dir, out_dir, args.checkpoint)
+    if attn_manifest.TC_BULK:
+        print(
+            f"attn_full_prefill: tcgen05 bulk up to {args.tc_bulk_keys} keys (seq_len <= "
+            f"{args.tc_bulk_keys + attn_manifest.REL_EXTENT + attn_manifest.PAGE - 1}); "
+            + ("longer chunks use the mma.sync fallback" if attn_manifest.max_bulk_keys(args.context) > args.tc_bulk_keys
+               else "covers --context")
+        )
     print(
         f"Generated {out_dir / 'model.json'} "
         f"(modules={len(manifest['modules'])}, buffers={len(manifest['buffers'])}, "
