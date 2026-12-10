@@ -70,13 +70,13 @@ FULL_VERIFY_SPLIT_BANDS = (  # above it: seqs lo..hi -> S * seqs splits
     (65, 128, 4),
     (129, None, 2),
 )
-FULL_VERIFY_CTAS_PER_SM = 3  # `kern_attn_full_verify_split` occupancy
+FULL_VERIFY_CTAS_PER_SM = {8: 3, 10: 3, 12: 2, 16: 2}  # `full_split` occupancy per verify row count (168 / 255 regs)
 FULL_VERIFY_MAX_SPLITS = 64  # combine_dyn reads at most two splits per lane
 
 
-def full_verify_splits(sms: int) -> int:
+def full_verify_splits(sms: int, ctas_per_sm: int) -> int:
     """Total splits for seqs <= FULL_VERIFY_TABLE_SEQS: one full wave of split CTAs (x 8 kv heads)."""
-    return min(sms * FULL_VERIFY_CTAS_PER_SM // 8, FULL_VERIFY_MAX_SPLITS)
+    return min(sms * ctas_per_sm // 8, FULL_VERIFY_MAX_SPLITS)
 
 # SM103 full-attention prefill bulk (tokens >= TC_BULK_MIN_TOKENS): gather paged FP8 KV into dense bf16 Kd / Vd,
 # tcgen05 FMHA over TC_BULK_SPLITS key splits, combine. Kd / Vd hold tc_bulk_keys + TC_BULK_SPLITS * 128 rows;
@@ -87,8 +87,39 @@ TC_BULK_SPLITS = 3
 TC_BULK_KEYS = 131072
 TC_BULK_MIN_TOKENS = 513
 
-DEFAULT_CONTEXT = 1048576 + PAGE  # 1,048,640 (headroom for MTP rows=8)
+DEFAULT_CONTEXT = 1048576 + PAGE  # 1,048,640 (headroom for a DSpark round's rows)
 DEFAULT_PAGE_COLUMNS = DEFAULT_CONTEXT // PAGE + 1  # 16,385
+
+
+SPEC_BLOCK = 8  # default DSpark round rows per sequence (anchor + drafts)
+
+# Target verify attention entries in rel_verify_sm120 per round block size. Hook for the verify-attention owner:
+# block 10 reads the `_q10` builds (same params as the 8-row kernels).
+# `full_split_o3` runs 3 CTAs per SM (seqs >= 2); for 12 / 16 rows it is a separate Q-in-smem build.
+VERIFY_ATTN_ENTRIES: dict[int, dict[str, str]] = {
+    8: {
+        "full_split": "kern_attn_full_verify_split",
+        "full_split_o3": "kern_attn_full_verify_split",
+        "full_combine": "kern_attn_verify_combine_dyn",
+        "swa_split": "kern_attn_swa_verify_split",
+    },
+    **{
+        q: {
+            "full_split": f"kern_attn_full_verify_split_q{q}",
+            "full_split_o3": f"kern_attn_full_verify_split_q{q}" + ("_o3" if q >= 12 else ""),
+            "full_combine": f"kern_attn_verify_combine_dyn_q{q}",
+            "swa_split": f"kern_attn_swa_verify_split_q{q}",
+        }
+        for q in (10, 12, 16)
+    },
+}
+
+
+def spec_suffix(block_size: int) -> str:
+    """Module suffix of sconv / attn_prologue builds for `block_size` round rows (-DDSPARK_BLOCK)."""
+    if block_size not in VERIFY_ATTN_ENTRIES:
+        raise ValueError(f"block size {block_size}: verify kernels exist for {tuple(VERIFY_ATTN_ENTRIES)}")
+    return "" if block_size == SPEC_BLOCK else f"_b{block_size}"
 
 
 def _b(name: str, offset: int = 0) -> dict[str, Any]:
@@ -178,11 +209,15 @@ def register_modules(
     modules: dict[str, Any],
     kernels_dir: Path,
     dsl: dict[str, Any] | None = None,
+    block_size: int = SPEC_BLOCK,
 ) -> dict[str, Any]:
-    """Register sconv.cubin, attn_prologue.cubin, and all attn_*.cubin Triton AOT modules."""
+    """Register sconv.cubin, attn_prologue.cubin (+ their round builds for `block_size`), and all attn_*.cubin
+    Triton AOT modules."""
     if dsl is None:
         dsl = load_dsl(kernels_dir)
-    for mod_name in ("sconv", "attn_prologue", "rel_attn_sm120", "rel_verify_sm120", "bf16_gemv_sm120", *TC_BULK_MODULES):
+    suf = spec_suffix(block_size)
+    spec_builds = (f"sconv{suf}", f"attn_prologue{suf}") if suf else ()
+    for mod_name in ("sconv", "attn_prologue", "rel_attn_sm120", "rel_verify_sm120", "bf16_gemv_sm120", *TC_BULK_MODULES, *spec_builds):
         cubin_path = kernels_dir / f"{mod_name}.cubin"
         modules[mod_name] = {
             "source": cubin_path.name,
@@ -209,8 +244,10 @@ def register_buffers(
     page_columns: int = DEFAULT_PAGE_COLUMNS,
     include_inputs: bool = True,
     include_scales: bool = True,
+    block_size: int = SPEC_BLOCK,
 ) -> None:
     """Declare shared M3 input, workspace, and carry scale buffers."""
+    round_rows = max_seqs * block_size
     if include_inputs:
         buffers.setdefault(
             "positions",
@@ -233,14 +270,14 @@ def register_buffers(
             {"dtype": "i32", "shape": [1, "seqs"], "kind": "input", "domain": {"index_into": "seq_state", "stride": SEQ_STATE_BYTES}},
         )
 
-    part_tokens = max(64, max_seqs * 8)
+    part_tokens = max(64, round_rows)
     buffers["sconv.dyn_k"] = {"dtype": "bf16", "shape": ["tokens", 32], "kind": "workspace"}
     buffers["sconv.dyn_v"] = {"dtype": "bf16", "shape": ["tokens", 32], "kind": "workspace"}
     buffers["sconv.k_out"] = {"dtype": "bf16", "shape": ["tokens", 1024], "kind": "workspace"}
     buffers["sconv.v_out"] = {"dtype": "bf16", "shape": ["tokens", 1024], "kind": "workspace"}
     buffers["sconv.verify_raw"] = {
         "dtype": "bf16",
-        "shape": [NUM_VISITS, max_seqs * 8, SCONV_RAW_ROW_ELEMS],
+        "shape": [NUM_VISITS, round_rows, SCONV_RAW_ROW_ELEMS],
         "kind": "workspace",
     }
 
@@ -251,12 +288,12 @@ def register_buffers(
     buffers["attn.swa_v"] = {"dtype": "fp8e4m3", "shape": ["tokens", KV_HEADS, HEAD_DIM], "kind": "workspace"}
     buffers["attn.verify_swa_k"] = {
         "dtype": "fp8e4m3",
-        "shape": [40, max_seqs * 8, KV_HEADS, HEAD_DIM],
+        "shape": [40, round_rows, KV_HEADS, HEAD_DIM],
         "kind": "workspace",
     }
     buffers["attn.verify_swa_v"] = {
         "dtype": "fp8e4m3",
-        "shape": [40, max_seqs * 8, KV_HEADS, HEAD_DIM],
+        "shape": [40, round_rows, KV_HEADS, HEAD_DIM],
         "kind": "workspace",
     }
     buffers["attn.o_part"] = {"dtype": "f32", "shape": [64, part_tokens, HEADS, HEAD_DIM], "kind": "workspace"}
@@ -397,9 +434,13 @@ def register_ops(
     max_tokens: int | None = None,
     context: int = DEFAULT_CONTEXT,
     tc_bulk_keys: int = TC_BULK_KEYS,
+    block_size: int = SPEC_BLOCK,
     sms: int = 110,
 ) -> None:
-    """Register all M3 sconv, attn_prologue, SWA commit, and rel_attention ops."""
+    """Register all M3 sconv, attn_prologue, SWA commit, and rel_attention ops; round (verify / spec commit)
+    launches use the `block_size` builds."""
+    suf = spec_suffix(block_size)
+    verify_entries = VERIFY_ATTN_ENTRIES[block_size]
     # Linear projection for dynamic sconv weight_proj & general bf16 gemm
     # Small-M (tokens <= 32) uses SM120 256-bit v8.b32 direct-register MMA/GEMV with PDL;
     # tokens >= 33 falls back to cuBLASLt BF16 TN.
@@ -683,7 +724,7 @@ def register_ops(
             "impl": {
                 "launches": [
                     {
-                        "module": "sconv",
+                        "module": f"sconv{suf}",
                         "entry": "kern_sconv_static_verify",
                         "params": [
                             "in buffer<bf16>", "in buffer<bf16>", "in state", "in buffer<i32>", "in buffer<i64>",
@@ -776,7 +817,7 @@ def register_ops(
         "impl": {
             "launches": [
                 {
-                    "module": "sconv",
+                    "module": f"sconv{suf}",
                     "entry": "kern_sconv_static_mlp_verify",
                     "params": [
                         "in buffer<bf16>", "in buffer<bf16>", "in state", "in buffer<i32>", "in buffer<i64>",
@@ -844,7 +885,7 @@ def register_ops(
         "impl": {
             "launches": [
                 {
-                    "module": "sconv",
+                    "module": f"sconv{suf}",
                     "entry": "kern_sconv_dynamic_verify",
                     "params": [
                         "in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "in state", "in buffer<i32>",
@@ -862,7 +903,7 @@ def register_ops(
         "impl": {
             "launches": [
                 {
-                    "module": "sconv",
+                    "module": f"sconv{suf}",
                     "entry": "kern_sconv_spec_commit_all",
                     "params": ["in buffer<bf16>", "inout state", "in buffer<i32>", "in buffer<i32>", "in buffer<i32>", "i32"],
                     "grid": ["seqs", NUM_VISITS, 3],
@@ -1010,7 +1051,7 @@ def register_ops(
         "impl": {
             "launches": [
                 {
-                    "module": "attn_prologue",
+                    "module": f"attn_prologue{suf}",
                     "entry": "kern_attn_prologue_swa_verify",
                     "grid": ["tokens", 6, 1],
                     "block": [256, 1, 1],
@@ -1044,7 +1085,7 @@ def register_ops(
         "impl": {
             "launches": [
                 {
-                    "module": "attn_prologue",
+                    "module": f"attn_prologue{suf}",
                     "entry": "kern_spec_swa_commit_all",
                     "params": [
                         "in buffer<fp8e4m3>", "in buffer<fp8e4m3>", "in buffer<i64>", "in buffer<i32>",
@@ -1106,7 +1147,7 @@ def register_ops(
     }
     bulk_launches, bulk_scratch = (
         tc_bulk_prefill(
-            max_tokens or max(2048, max_seqs * 8), tc_bulk_keys, max_bulk_keys(context) > tc_bulk_keys,
+            max_tokens or max(2048, max_seqs * block_size), tc_bulk_keys, max_bulk_keys(context) > tc_bulk_keys,
         ) if TC_BULK else ([sm120_bulk], {})
     )
     ops["attn_full_prefill"] = {
@@ -1248,7 +1289,8 @@ def register_ops(
     # Full Verify: SM120 CUDA 2-phase bulk+tail proportional dynamic split-KV + 4-warp float4 PDL combine.
     # Up to FULL_VERIFY_TABLE_SEQS seqs: one wave of split CTAs, balanced across sequences by KV pages.
     # Above: S splits per seq by FULL_VERIFY_SPLIT_BANDS (total_splits is a var expression, packed).
-    table_splits = full_verify_splits(sms)
+    single_splits = full_verify_splits(sms, FULL_VERIFY_CTAS_PER_SM[block_size])
+    table_splits = full_verify_splits(sms, 3)
     full_verify_split_params = [
         "in buffer<bf16>", "in state", "in buffer<bf16>",
         "in buffer<i32>", "in buffer<i32>",
@@ -1261,10 +1303,10 @@ def register_ops(
         "i32", "i32", "i32", "i32",
     ]
 
-    def full_verify_pair(grid_x: Any, total: dict[str, Any], split_tail: str, when_cond: dict[str, Any]):
+    def full_verify_pair(entry: str, grid_x: Any, total: dict[str, Any], split_tail: str, when_cond: dict[str, Any]):
         split = {
             "module": "rel_verify_sm120",
-            "entry": "kern_attn_full_verify_split",
+            "entry": entry,
             "params": [*full_verify_split_params[:-1], split_tail],
             "grid": [grid_x, 8, 1],
             "block": [128, 1, 1],
@@ -1280,7 +1322,7 @@ def register_ops(
         }
         combine = {
             "module": "rel_verify_sm120",
-            "entry": "kern_attn_verify_combine_dyn",
+            "entry": verify_entries["full_combine"],
             "params": [*full_verify_comb_dyn_params[:-1], split_tail],
             "grid": ["tokens", HEADS, 1],
             "block": [32, 1, 1],
@@ -1295,14 +1337,19 @@ def register_ops(
         return [split, combine]
 
     many = max_seqs > FULL_VERIFY_TABLE_SEQS
-    fixed_bands = ((table_splits, {"var": "seqs", **({"max": FULL_VERIFY_TABLE_SEQS} if many else {})}),)
+    fixed_bands = (
+        (verify_entries["full_split"], single_splits, {"var": "seqs", "max": 1}),
+        (verify_entries["full_split_o3"], table_splits,
+         {"var": "seqs", "min": 2, "max": FULL_VERIFY_TABLE_SEQS if many else max_seqs}),
+    )
     many_bands = [(lo, hi, s) for lo, hi, s in FULL_VERIFY_SPLIT_BANDS if lo <= max_seqs]
     full_verify_launches = [
-        *(l for total, when_cond in fixed_bands for l in full_verify_pair(total, _i32(total), "i32", when_cond)),
+        *(l for e, total, when_cond in fixed_bands for l in full_verify_pair(e, total, _i32(total), "i32", when_cond)),
         *(
             l
             for lo, hi, s in many_bands
             for l in full_verify_pair(
+                verify_entries["full_split_o3"],
                 _mul("seqs", s),
                 {"pack": {"size": 4, "fields": [{"at": 0, "expr": _mul("seqs", s)}]}},
                 "bytes<4>",
@@ -1314,8 +1361,8 @@ def register_ops(
         "params": full_if_params,
         "impl": {
             "scratch": {
-                "o_part": {"dtype": "f32", "shape": [max(table_splits, 41), "tokens", HEADS, HEAD_DIM]},
-                "lse_part": {"dtype": "f32", "shape": [max(table_splits, 41), "tokens", HEADS]},
+                "o_part": {"dtype": "f32", "shape": [max(single_splits, table_splits, 41), "tokens", HEADS, HEAD_DIM]},
+                "lse_part": {"dtype": "f32", "shape": [max(single_splits, table_splits, 41), "tokens", HEADS]},
             },
             "launches": full_verify_launches,
         },
@@ -1392,7 +1439,7 @@ def register_ops(
         swa_verify_launches.append(
             {
                 "module": "rel_verify_sm120",
-                "entry": "kern_attn_swa_verify_split",
+                "entry": verify_entries["swa_split"],
                 "params": swa_verify_split_params,
                 "grid": [num_splits, 8, "seqs"],
                 "block": [128, 1, 1],
@@ -1554,6 +1601,7 @@ def emit_sconv_kv(
     stride_k: int = 1024,
     stride_v: int = 1024,
     max_seqs: int = 8,
+    block_size: int = SPEC_BLOCK,
     positions_buf: str = "positions",
     valid_buf: str = "valid",
     lines_buf: str = "seq_state.lines",
@@ -1561,7 +1609,7 @@ def emit_sconv_kv(
     """Emit k_sconv and v_sconv calls for visit `visit_idx` (physical `phys_idx`)."""
     is_local = phys_idx not in FULL_LAYER_IDS
     t_var = _mode_tokens(mode)
-    raw_base = visit_idx * max_seqs * 8 * SCONV_RAW_ROW_ELEMS
+    raw_base = visit_idx * max_seqs * block_size * SCONV_RAW_ROW_ELEMS
 
     use_pair_dyn = (not is_local) and (mode != "prefill")
     if use_pair_dyn:
@@ -1651,6 +1699,7 @@ def emit_sconv_attn(
     *,
     stride_x: int = 2304,
     max_seqs: int = 8,
+    block_size: int = SPEC_BLOCK,
     positions_buf: str = "positions",
     valid_buf: str = "valid",
     lines_buf: str = "seq_state.lines",
@@ -1676,7 +1725,7 @@ def emit_sconv_attn(
             "args": [attn_proj_out, w_buf, _s("seq_state"), _b(lines_buf), _b(positions_buf), _b(valid_buf), attn_out, _i32(stride_x), _i64(stream_off)],
         })
     elif mode == "round":
-        raw_base = visit_idx * max_seqs * 8 * SCONV_RAW_ROW_ELEMS
+        raw_base = visit_idx * max_seqs * block_size * SCONV_RAW_ROW_ELEMS
         calls.append({
             "label": f"v{visit_idx}.attn_sconv.verify",
             "op": "sconv_static_2304_verify",
@@ -1696,6 +1745,7 @@ def emit_sconv_mlp(
     *,
     stride_x: int = 2304,
     max_seqs: int = 8,
+    block_size: int = SPEC_BLOCK,
     positions_buf: str = "positions",
     valid_buf: str = "valid",
     lines_buf: str = "seq_state.lines",
@@ -1724,7 +1774,7 @@ def emit_sconv_mlp(
             "args": [moe_out, w_buf, _s("seq_state"), _b(lines_buf), _b(positions_buf), _b(valid_buf), out, res_arg, addend, _i32(stride_x), _i64(stream_off), _i32(has_res)],
         })
     elif mode == "round":
-        raw_base = visit_idx * max_seqs * 8 * SCONV_RAW_ROW_ELEMS
+        raw_base = visit_idx * max_seqs * block_size * SCONV_RAW_ROW_ELEMS
         calls.append({
             "label": f"v{visit_idx}.mlp_sconv.verify",
             "op": "sconv_mlp_verify",
@@ -1789,6 +1839,7 @@ def emit_layer_calls(
     stride_gate: int = 3072,
     stride_sink: int = 24,
     max_seqs: int = 8,
+    block_size: int = SPEC_BLOCK,
     positions_buf: str = "positions",
     valid_buf: str = "valid",
     lengths_buf: str = "lengths",
@@ -1821,7 +1872,7 @@ def emit_layer_calls(
             })
             attn_op = "attn_full_prefill"
         else:
-            rows_per_seq = 8 if mode == "round" else 1
+            rows_per_seq = block_size if mode == "round" else 1
             prologue_op = "attn_prologue_full_verify" if mode == "round" else "attn_prologue_full_decode"
             calls.append({
                 "label": f"v{visit_idx}.attn_prologue",
@@ -1905,7 +1956,7 @@ def emit_layer_calls(
             ],
         })
     elif mode == "round":
-        slice_bytes = swa_idx * max_seqs * 8 * KV_HEADS * HEAD_DIM
+        slice_bytes = swa_idx * max_seqs * block_size * KV_HEADS * HEAD_DIM
         k_slice = _b("attn.verify_swa_k", slice_bytes)
         v_slice = _b("attn.verify_swa_v", slice_bytes)
         calls.append({
@@ -2002,18 +2053,21 @@ def build_unit_manifest(
     include_full_visit: int = 5,
     include_swa_visit: int = 0,
     kv_scales: dict[str, dict[str, float]] | None = None,
+    block_size: int = SPEC_BLOCK,
 ) -> dict[str, Any]:
     """Build a standalone valid schema-v7 manifest exercising M3 ops for CPU `kern verify`."""
     modules: dict[str, Any] = {}
     states: dict[str, Any] = {}
     buffers: dict[str, Any] = {}
     ops: dict[str, Any] = {}
-    dsl = register_modules(modules, kernels_dir)
+    dsl = register_modules(modules, kernels_dir, block_size=block_size)
     register_states(states)
-    register_buffers(buffers, max_seqs=max_seqs, chunk=chunk, context=context, page_columns=page_columns)
+    register_buffers(
+        buffers, max_seqs=max_seqs, chunk=chunk, context=context, page_columns=page_columns, block_size=block_size,
+    )
     register_ops(
         ops, dsl, max_seqs=max_seqs, page_columns=page_columns,
-        max_tokens=max(chunk, max_seqs * 8), context=context,
+        max_tokens=max(chunk, max_seqs * block_size), context=context, block_size=block_size,
     )
 
     # Synthetic input/output/weight buffers to exercise all programs cleanly
@@ -2031,7 +2085,7 @@ def build_unit_manifest(
     buffers["test.attn_sconv_out"] = {"dtype": "bf16", "shape": ["tokens", HIDDEN_SIZE], "kind": "workspace"}
     buffers["test.mlp_out"] = {"dtype": "bf16", "shape": ["tokens", HIDDEN_SIZE], "kind": "output"}
     buffers["test.attn_y"] = {"dtype": "bf16", "shape": ["tokens", 3072], "kind": "output"}
-    buffers["spec.accepted"] = {"dtype": "i32", "shape": ["seqs"], "kind": "input", "domain": {"min": 1, "max": 8}}
+    buffers["spec.accepted"] = {"dtype": "i32", "shape": ["seqs"], "kind": "input", "domain": {"min": 1, "max": block_size}}
 
     for p in (VISIT_TO_PHYS[include_full_visit], VISIT_TO_PHYS[include_swa_visit]):
         buffers[f"model.llm.layers.{p}.attn.q_l2_clip.scale"] = {"dtype": "bf16", "shape": [24, 128], "kind": "input"}
@@ -2060,7 +2114,7 @@ def build_unit_manifest(
     for prog_name, mode, batch in (
         ("prefill", "prefill", {"groups": 1, "rows": "tokens", "context": "ctx"}),
         ("decode", "decode_batch", {"groups": max_seqs, "rows": 1}),
-        ("round", "round", {"groups": max_seqs, "rows": 8}),
+        ("round", "round", {"groups": max_seqs, "rows": block_size}),
     ):
         tau_op = "attn_log_tau_decode" if mode in ("decode", "decode_batch") else "attn_log_tau"
         tau_var = "seqs" if mode in ("decode", "decode_batch") else "tokens"
@@ -2073,19 +2127,20 @@ def build_unit_manifest(
             emit_sconv_kv(
                 calls, mode, v_id, p_id,
                 _b("test.k"), _b("test.v"), _b("test.x_k"), _b("test.x_v"),
-                _b("sconv.k_out"), _b("sconv.v_out"), max_seqs=max_seqs,
+                _b("sconv.k_out"), _b("sconv.v_out"), max_seqs=max_seqs, block_size=block_size,
             )
             emit_layer_calls(
                 calls, mode, v_id, p_id,
                 _b("test.q"), _b("test.r"), _b("sconv.k_out"), _b("sconv.v_out"),
                 _b("test.gate"), _b("test.sink"), _b("test.attn_y"),
-                ks_v, vs_v, max_seqs=max_seqs,
+                ks_v, vs_v, max_seqs=max_seqs, block_size=block_size,
             )
-            emit_sconv_attn(calls, mode, v_id, p_id, _b("test.attn_proj"), _b("test.attn_sconv_out"), max_seqs=max_seqs)
+            emit_sconv_attn(calls, mode, v_id, p_id, _b("test.attn_proj"), _b("test.attn_sconv_out"), max_seqs=max_seqs,
+                            block_size=block_size)
             emit_sconv_mlp(
                 calls, mode, v_id, p_id,
                 _b("test.moe_out"), _b("test.mlp_out"), _b("test.attn_sconv_out"), _b("test.res"),
-                max_seqs=max_seqs,
+                max_seqs=max_seqs, block_size=block_size,
             )
         if mode == "round":
             emit_sconv_spec_commit(calls)
@@ -2096,7 +2151,7 @@ def build_unit_manifest(
         "schema_version": 7,
         "model": "inkling-2-mini-m3-unit",
         "vars": {
-            "tokens": {"max": max(chunk, max_seqs * 8), "axis": "rows"},
+            "tokens": {"max": max(chunk, max_seqs * block_size), "axis": "rows"},
             "seqs": {"max": max_seqs, "axis": "groups"},
             "ctx": {"max": context},
         },

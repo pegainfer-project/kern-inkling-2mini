@@ -3,6 +3,7 @@
 // plus SM120 Blackwell Tensor-Core Split-KV Paged FP8 Attention + PDL Combine for DSpark layer 1.
 
 #include "fp8_bf16.cuh"
+#include "spec_rows.cuh"
 #include <cuda_bf16.h>
 #include <cmath>
 #include <cstdint>
@@ -55,7 +56,8 @@ extern "C" __global__ void kern_ones_i32(int* __restrict__ out, int n) {
 
 // ============================================================================
 // SM120 Blackwell Transposed-MMA Split-KV Paged FP8 Attention for DSpark Layer 1
-// Bidirectional block attention: Qlen=8, H=24, HKV=8, G=3, M=24, D=128, PAGE=64
+// Bidirectional block attention: Qlen=DSPARK_BLOCK (8 or 10), H=24, HKV=8, G=3, M=3*Qlen (padded to n8 tiles),
+// D=128, PAGE=64
 // - 1 full page (64 keys) per tile, 16B XOR-swizzled cp.async.cg double-buffered K + overlapped V
 // - Q resident in registers (zero SMEM Q reads in hot loop)
 // - Blackwell 1-instr cvt.rn.bf16x2.e4m3x2 (F2FP.BF16.E4M3)
@@ -70,11 +72,18 @@ using bf16 = __nv_bfloat16;
 constexpr int kDsHeads = 24;
 constexpr int kDsGroup = 3;
 constexpr int kDsHeadDim = 128;
-constexpr int kDsQlen = 8;
-constexpr int kDsM = kDsQlen * kDsGroup;  // 24
+constexpr int kDsQlen = kSpecRows;
+static_assert(kDsQlen >= 1 && kDsQlen <= 16, "live block is one 16-key MMA step");
+constexpr int kDsM = kDsQlen * kDsGroup;
+constexpr int kDsMT = (kDsM + 7) / 8;     // n8 query tiles
+constexpr int kDsMPad = kDsMT * 8;
+constexpr bool kDsPadM = kDsMPad != kDsM;
+constexpr int kDsOSteps = (kDsMPad * 32 + 127) / 128;
 constexpr int kDsBN = 64;                 // == PAGE=64 (1 page per tile)
 constexpr int kDsThreads = 128;           // 4 warps
 constexpr int kDsPRow = 72;               // 72 bf16 = 144 B -> zero bank conflicts
+constexpr bool kDsQSmem = kDsMT > 4;      // register-resident Q spills above 4 n8 tiles (168-reg cap): smem
+constexpr int kDsQPitch = kDsHeadDim + 8; // 272 B rows: conflict-free 8 B fragment loads
 
 constexpr float kDsLog2E = 1.4426950408889634f;
 constexpr float kDsNegInf = -INFINITY;
@@ -201,16 +210,80 @@ __device__ __forceinline__ void ds_cp_async_paged_tile(
   }
 }
 
+// Q^T B-fragments matching the ldmatrix_x4 K layout (d = ds*16 + tig*4..+3); rows outside the block are zero.
+template <bool SMEM = kDsQSmem>
+struct DsQ;
+
+template <>
+struct DsQ<false> {
+  uint32_t b0[8][kDsMT];
+  uint32_t b1[8][kDsMT];
+
+  __device__ __forceinline__ void load(const bf16* __restrict__ Q, int64_t stride_q_t, int q_start, int num_tokens,
+                                       int kv_head, int gid, int tig, bf16 (*)[kDsQPitch], int) {
+#pragma unroll
+    for (int mt = 0; mt < kDsMT; ++mt) {
+      const int m = mt * 8 + gid;
+      const int tok = m / kDsGroup;
+      const int head = kv_head * kDsGroup + (m - tok * kDsGroup);
+      const int token = q_start + tok;
+      const bool q_ok = (!kDsPadM || m < kDsM) && token < num_tokens;
+      const bf16* q_row = q_ok ? (Q + static_cast<int64_t>(token) * stride_q_t + head * kDsHeadDim) : nullptr;
+#pragma unroll
+      for (int ds = 0; ds < 8; ++ds) {
+        if (q_ok) {
+          const uint2 qv = *reinterpret_cast<const uint2*>(q_row + ds * 16 + tig * 4);
+          b0[ds][mt] = qv.x;
+          b1[ds][mt] = qv.y;
+        } else {
+          b0[ds][mt] = 0u;
+          b1[ds][mt] = 0u;
+        }
+      }
+    }
+  }
+
+  __device__ __forceinline__ uint2 operator()(int ds, int mt) const { return make_uint2(b0[ds][mt], b1[ds][mt]); }
+};
+
+template <>
+struct DsQ<true> {
+  const bf16 (*q)[kDsQPitch];
+  int gid, tig;
+
+  __device__ __forceinline__ void load(const bf16* __restrict__ Q, int64_t stride_q_t, int q_start, int num_tokens,
+                                       int kv_head, int gid_, int tig_, bf16 (*q_s)[kDsQPitch], int tid) {
+    for (int idx = tid; idx < kDsMPad * (kDsHeadDim / 8); idx += kDsThreads) {
+      const int m = idx / (kDsHeadDim / 8);
+      const int c = idx - m * (kDsHeadDim / 8);
+      const int tok = m / kDsGroup;
+      const int head = kv_head * kDsGroup + (m - tok * kDsGroup);
+      const int token = q_start + tok;
+      const bool q_ok = (!kDsPadM || m < kDsM) && token < num_tokens;
+      *reinterpret_cast<uint4*>(&q_s[m][c * 8]) = q_ok
+          ? *reinterpret_cast<const uint4*>(Q + static_cast<int64_t>(token) * stride_q_t + head * kDsHeadDim + c * 8)
+          : make_uint4(0u, 0u, 0u, 0u);
+    }
+    __syncthreads();
+    q = q_s;
+    gid = gid_;
+    tig = tig_;
+  }
+
+  __device__ __forceinline__ uint2 operator()(int ds, int mt) const {
+    return *reinterpret_cast<const uint2*>(&q[mt * 8 + gid][ds * 16 + tig * 4]);
+  }
+};
+
 // S^T = K_fp8[64x128] @ Q^T[128x24] for warp w (keys w*16..w*16+15) via 4 hardware ldmatrix_x4!
 __device__ __forceinline__ void ds_compute_kq_fp8_ldm(
-    float (&s)[3][4],
+    float (&s)[kDsMT][4],
     const uint4* __restrict__ smem_k,
-    const uint32_t (&q_b0)[8][3],
-    const uint32_t (&q_b1)[8][3],
+    const DsQ<>& qop,
     int w,
     int lane) {
 #pragma unroll
-  for (int mt = 0; mt < 3; ++mt) {
+  for (int mt = 0; mt < kDsMT; ++mt) {
     s[mt][0] = 0.0f; s[mt][1] = 0.0f; s[mt][2] = 0.0f; s[mt][3] = 0.0f;
   }
   const int k_ld_row = w * 16 + ((lane >> 4) << 3) + (lane & 7);
@@ -227,25 +300,27 @@ __device__ __forceinline__ void ds_compute_kq_fp8_ldm(
     uint32_t a2 = ds_cvt_e4m3x2_to_bf16x2(static_cast<uint16_t>(b0 >> 16));
     uint32_t a3 = ds_cvt_e4m3x2_to_bf16x2(static_cast<uint16_t>(b2 >> 16));
 #pragma unroll
-    for (int mt = 0; mt < 3; ++mt) {
-      ds_mma_m16n8k16_bf16(s[mt], a0, a1, a2, a3, q_b0[ds_lo][mt], q_b1[ds_lo][mt]);
+    for (int mt = 0; mt < kDsMT; ++mt) {
+      const uint2 q = qop(ds_lo, mt);
+      ds_mma_m16n8k16_bf16(s[mt], a0, a1, a2, a3, q.x, q.y);
     }
     uint32_t c0 = ds_cvt_e4m3x2_to_bf16x2(static_cast<uint16_t>(b1));
     uint32_t c1 = ds_cvt_e4m3x2_to_bf16x2(static_cast<uint16_t>(b3));
     uint32_t c2 = ds_cvt_e4m3x2_to_bf16x2(static_cast<uint16_t>(b1 >> 16));
     uint32_t c3 = ds_cvt_e4m3x2_to_bf16x2(static_cast<uint16_t>(b3 >> 16));
 #pragma unroll
-    for (int mt = 0; mt < 3; ++mt) {
-      ds_mma_m16n8k16_bf16(s[mt], c0, c1, c2, c3, q_b0[ds_hi][mt], q_b1[ds_hi][mt]);
+    for (int mt = 0; mt < kDsMT; ++mt) {
+      const uint2 q = qop(ds_hi, mt);
+      ds_mma_m16n8k16_bf16(s[mt], c0, c1, c2, c3, q.x, q.y);
     }
   }
 }
 
 // O^T += V_fp8^T[128x64] @ P^T[64x24] for warp w (dims w*32..w*32+31) via 4 hardware ldmatrix_x2_trans_b8!
 __device__ __forceinline__ void ds_compute_vp_fp8_ldm(
-    float (&acc)[2][3][4],
+    float (&acc)[2][kDsMT][4],
     const uint4* __restrict__ smem_v,
-    const bf16 (&smem_p)[kDsM][kDsPRow],
+    const bf16 (&smem_p)[kDsMPad][kDsPRow],
     int w,
     int lane,
     int gid,
@@ -259,9 +334,9 @@ __device__ __forceinline__ void ds_compute_vp_fp8_ldm(
     uint32_t vb0, vb1, vb2, vb3;
     ds_ldmatrix_x2_trans_b8(vb0, vb1, vb2, vb3, &smem_v[vr * 8 + ds_swiz_c16(vr, v_dp)]);
 
-    uint32_t b0[3], b1[3];
+    uint32_t b0[kDsMT], b1[kDsMT];
 #pragma unroll
-    for (int mt = 0; mt < 3; ++mt) {
+    for (int mt = 0; mt < kDsMT; ++mt) {
       const int m = mt * 8 + gid;
       const uint2 pv = *reinterpret_cast<const uint2*>(&smem_p[m][k_base + tig * 4]);
       b0[mt] = pv.x;
@@ -273,7 +348,7 @@ __device__ __forceinline__ void ds_compute_vp_fp8_ldm(
     uint32_t a2 = ds_cvt_e4m3x2_to_bf16x2(static_cast<uint16_t>(vb0 >> 16));
     uint32_t a3 = ds_cvt_e4m3x2_to_bf16x2(static_cast<uint16_t>(vb1 >> 16));
 #pragma unroll
-    for (int mt = 0; mt < 3; ++mt) {
+    for (int mt = 0; mt < kDsMT; ++mt) {
       ds_mma_m16n8k16_bf16(acc[0][mt], a0, a1, a2, a3, b0[mt], b1[mt]);
     }
 
@@ -282,7 +357,7 @@ __device__ __forceinline__ void ds_compute_vp_fp8_ldm(
     uint32_t c2 = ds_cvt_e4m3x2_to_bf16x2(static_cast<uint16_t>(vb2 >> 16));
     uint32_t c3 = ds_cvt_e4m3x2_to_bf16x2(static_cast<uint16_t>(vb3 >> 16));
 #pragma unroll
-    for (int mt = 0; mt < 3; ++mt) {
+    for (int mt = 0; mt < kDsMT; ++mt) {
       ds_mma_m16n8k16_bf16(acc[1][mt], c0, c1, c2, c3, b0[mt], b1[mt]);
     }
   }
@@ -292,9 +367,9 @@ __device__ __forceinline__ void ds_compute_vp_fp8_ldm(
 struct DsparkPagedSmem {
   alignas(16) uint4 k[2][kDsBN * 8];            // 16,384 B (reused for live K and O epilogue staging)
   alignas(16) uint4 v[kDsBN * 8];               //  8,192 B (also holds live BF16 V)
-  alignas(16) bf16 p[kDsM][kDsPRow];            //  3,456 B
-  alignas(16) float m[4][kDsM];                 //    384 B
-  alignas(16) float l[4][kDsM];                 //    384 B
+  alignas(16) bf16 p[kDsMPad][kDsPRow];         //  3,456 B at Qlen 8
+  alignas(16) float m[4][kDsMPad];              //    384 B
+  alignas(16) float l[4][kDsMPad];              //    384 B
 };
 
 }  // namespace
@@ -420,38 +495,18 @@ __device__ __forceinline__ void dspark_attn_split_sm120_impl(
     ds_cp_async_commit();
   }
 
-  // Load Q[24][128] BF16 directly into registers matching ldmatrix_x4 K layout (d = ds*16 + tig*4..+3).
-  uint32_t q_b0[8][3];
-  uint32_t q_b1[8][3];
-#pragma unroll
-  for (int mt = 0; mt < 3; ++mt) {
-    const int m = mt * 8 + gid;
-    const int tok = m / kDsGroup;
-    const int head = kv_head * kDsGroup + (m - tok * kDsGroup);
-    const int token = q_start + tok;
-    const bf16* q_row = (token < num_tokens)
-        ? (Q + static_cast<int64_t>(token) * stride_q_t + head * kDsHeadDim)
-        : nullptr;
-#pragma unroll
-    for (int ds = 0; ds < 8; ++ds) {
-      if (token < num_tokens) {
-        const uint2 qv = *reinterpret_cast<const uint2*>(q_row + ds * 16 + tig * 4);
-        q_b0[ds][mt] = qv.x;
-        q_b1[ds][mt] = qv.y;
-      } else {
-        q_b0[ds][mt] = 0u;
-        q_b1[ds][mt] = 0u;
-      }
-    }
-  }
+  // Q^T fragments (registers, or smem above 5 tiles), matching the ldmatrix_x4 K layout.
+  __shared__ alignas(16) bf16 smem_q[kDsQSmem ? kDsMPad : 1][kDsQPitch];
+  DsQ<> qop;
+  qop.load(Q, stride_q_t, q_start, num_tokens, kv_head, gid, tig, smem_q, tid);
 
   const float qk_scale_old = softmax_scale * k_scale * kDsLog2E;
 
-  float m_i[3][2];
-  float l_i[3][2];
-  float acc[2][3][4];
+  float m_i[kDsMT][2];
+  float l_i[kDsMT][2];
+  float acc[2][kDsMT][4];
 #pragma unroll
-  for (int mt = 0; mt < 3; ++mt) {
+  for (int mt = 0; mt < kDsMT; ++mt) {
     m_i[mt][0] = kDsNegInf; m_i[mt][1] = kDsNegInf;
     l_i[mt][0] = 0.0f;      l_i[mt][1] = 0.0f;
 #pragma unroll
@@ -480,8 +535,8 @@ __device__ __forceinline__ void dspark_attn_split_sm120_impl(
     __syncthreads();
 
     // Phase 1: S^T = K_it @ Q^T (64 x 24) via 4 hardware ldmatrix_x4!
-    float s[3][4];
-    ds_compute_kq_fp8_ldm(s, smem.k[cur], q_b0, q_b1, w, lane);
+    float s[kDsMT][4];
+    ds_compute_kq_fp8_ldm(s, smem.k[cur], qop, w, lane);
 
     const int k_local0 = w * 16 + gid;
     const int k_local1 = k_local0 + 8;
@@ -489,7 +544,7 @@ __device__ __forceinline__ void dspark_attn_split_sm120_impl(
     const bool ok1 = is_full || ((k0 + k_local1 >= first_key) && (k0 + k_local1 < prefix));
 
 #pragma unroll
-    for (int mt = 0; mt < 3; ++mt) {
+    for (int mt = 0; mt < kDsMT; ++mt) {
       const int m0 = mt * 8 + tig * 2;
       const int m1 = m0 + 1;
       if (is_full) {
@@ -512,9 +567,9 @@ __device__ __forceinline__ void dspark_attn_split_sm120_impl(
     }
     __syncthreads();
 
-    float alpha[3][2];
+    float alpha[kDsMT][2];
 #pragma unroll
-    for (int mt = 0; mt < 3; ++mt) {
+    for (int mt = 0; mt < kDsMT; ++mt) {
       const int m0 = mt * 8 + tig * 2;
       const int m1 = m0 + 1;
       const float tm0 = fmaxf(fmaxf(smem.m[0][m0], smem.m[1][m0]), fmaxf(smem.m[2][m0], smem.m[3][m0]));
@@ -561,7 +616,7 @@ __device__ __forceinline__ void dspark_attn_split_sm120_impl(
     __syncthreads();
 
 #pragma unroll
-    for (int mt = 0; mt < 3; ++mt) {
+    for (int mt = 0; mt < kDsMT; ++mt) {
       const int m0 = mt * 8 + tig * 2;
       const int m1 = m0 + 1;
       const float sum0 = (smem.l[0][m0] + smem.l[1][m0]) + (smem.l[2][m0] + smem.l[3][m0]);
@@ -590,7 +645,7 @@ __device__ __forceinline__ void dspark_attn_split_sm120_impl(
 #pragma unroll
     for (int dt = 0; dt < 2; ++dt) {
 #pragma unroll
-      for (int mt = 0; mt < 3; ++mt) {
+      for (int mt = 0; mt < kDsMT; ++mt) {
         acc[dt][mt][0] *= v_scale;
         acc[dt][mt][1] *= v_scale;
         acc[dt][mt][2] *= v_scale;
@@ -599,7 +654,7 @@ __device__ __forceinline__ void dspark_attn_split_sm120_impl(
     }
   }
 
-  // ---------------- Live BF16 Draft Block (1..8 tokens, bidirectional) ----------------
+  // ---------------- Live BF16 Draft Block (1..kDsQlen tokens, bidirectional) ----------------
   if (do_live) {
     bf16 (*smem_kl)[kDsHeadDim] = reinterpret_cast<bf16 (*)[kDsHeadDim]>(&smem.k[0][0]);
     bf16 (*smem_vl)[kDsHeadDim] = reinterpret_cast<bf16 (*)[kDsHeadDim]>(&smem.v[0]);
@@ -624,9 +679,9 @@ __device__ __forceinline__ void dspark_attn_split_sm120_impl(
 
     const float qk_scale_live = softmax_scale * kDsLog2E;
     if (w == 0) {
-      float s[3][4];
+      float s[kDsMT][4];
 #pragma unroll
-      for (int mt = 0; mt < 3; ++mt) {
+      for (int mt = 0; mt < kDsMT; ++mt) {
         s[mt][0] = 0.0f; s[mt][1] = 0.0f; s[mt][2] = 0.0f; s[mt][3] = 0.0f;
       }
 #pragma unroll
@@ -639,44 +694,81 @@ __device__ __forceinline__ void dspark_attn_split_sm120_impl(
         const uint2 kv0 = *reinterpret_cast<const uint2*>(&smem_kl[k_row0][ds_swiz_q_col(k_row0, d_chunk8) + d_in8]);
         const uint2 kv1 = *reinterpret_cast<const uint2*>(&smem_kl[k_row1][ds_swiz_q_col(k_row1, d_chunk8) + d_in8]);
 #pragma unroll
-        for (int mt = 0; mt < 3; ++mt) {
-          ds_mma_m16n8k16_bf16(s[mt], kv0.x, kv1.x, kv0.y, kv1.y, q_b0[ds][mt], q_b1[ds][mt]);
+        for (int mt = 0; mt < kDsMT; ++mt) {
+          const uint2 q = qop(ds, mt);
+          ds_mma_m16n8k16_bf16(s[mt], kv0.x, kv1.x, kv0.y, kv1.y, q.x, q.y);
         }
       }
 
-      const bool k_ok = (gid < num_live);
+      if constexpr (kDsQlen <= 8) {
+        const bool k_ok = (gid < num_live);
 #pragma unroll
-      for (int mt = 0; mt < 3; ++mt) {
-        const int m0 = mt * 8 + tig * 2;
-        const int m1 = m0 + 1;
-        const float s0 = k_ok ? (s[mt][0] * qk_scale_live) : kDsNegInf;
-        const float s1 = k_ok ? (s[mt][1] * qk_scale_live) : kDsNegInf;
-        const float tm0 = ds_col_reduce_max8(s0);
-        const float tm1 = ds_col_reduce_max8(s1);
-        const float mn0 = fmaxf(m_i[mt][0], tm0);
-        const float mn1 = fmaxf(m_i[mt][1], tm1);
-        const float ms0 = (mn0 == kDsNegInf) ? 0.0f : mn0;
-        const float ms1 = (mn1 == kDsNegInf) ? 0.0f : mn1;
-        const float p0 = ds_ex2_approx(s0 - ms0);
-        const float p1 = ds_ex2_approx(s1 - ms1);
-        const float sum0 = ds_col_reduce_sum8(p0);
-        const float sum1 = ds_col_reduce_sum8(p1);
-        if (gid == 0) {
-          smem.m[0][m0] = tm0;
-          smem.m[0][m1] = tm1;
-          smem.l[0][m0] = sum0;
-          smem.l[0][m1] = sum1;
+        for (int mt = 0; mt < kDsMT; ++mt) {
+          const int m0 = mt * 8 + tig * 2;
+          const int m1 = m0 + 1;
+          const float s0 = k_ok ? (s[mt][0] * qk_scale_live) : kDsNegInf;
+          const float s1 = k_ok ? (s[mt][1] * qk_scale_live) : kDsNegInf;
+          const float tm0 = ds_col_reduce_max8(s0);
+          const float tm1 = ds_col_reduce_max8(s1);
+          const float mn0 = fmaxf(m_i[mt][0], tm0);
+          const float mn1 = fmaxf(m_i[mt][1], tm1);
+          const float ms0 = (mn0 == kDsNegInf) ? 0.0f : mn0;
+          const float ms1 = (mn1 == kDsNegInf) ? 0.0f : mn1;
+          const float p0 = ds_ex2_approx(s0 - ms0);
+          const float p1 = ds_ex2_approx(s1 - ms1);
+          const float sum0 = ds_col_reduce_sum8(p0);
+          const float sum1 = ds_col_reduce_sum8(p1);
+          if (gid == 0) {
+            smem.m[0][m0] = tm0;
+            smem.m[0][m1] = tm1;
+            smem.l[0][m0] = sum0;
+            smem.l[0][m1] = sum1;
+          }
+          smem.p[m0][gid] = __float2bfloat16_rn(p0);
+          smem.p[m1][gid] = __float2bfloat16_rn(p1);
+          smem.p[m0][gid + 8] = __float2bfloat16_rn(0.0f);
+          smem.p[m1][gid + 8] = __float2bfloat16_rn(0.0f);
         }
-        smem.p[m0][gid] = __float2bfloat16_rn(p0);
-        smem.p[m1][gid] = __float2bfloat16_rn(p1);
-        smem.p[m0][gid + 8] = __float2bfloat16_rn(0.0f);
-        smem.p[m1][gid + 8] = __float2bfloat16_rn(0.0f);
+      } else {
+        const bool k_ok0 = (gid < num_live);
+        const bool k_ok1 = (gid + 8 < num_live);
+#pragma unroll
+        for (int mt = 0; mt < kDsMT; ++mt) {
+          const int m0 = mt * 8 + tig * 2;
+          const int m1 = m0 + 1;
+          const float s0 = k_ok0 ? (s[mt][0] * qk_scale_live) : kDsNegInf;
+          const float s1 = k_ok0 ? (s[mt][1] * qk_scale_live) : kDsNegInf;
+          const float s2 = k_ok1 ? (s[mt][2] * qk_scale_live) : kDsNegInf;
+          const float s3 = k_ok1 ? (s[mt][3] * qk_scale_live) : kDsNegInf;
+          const float tm0 = ds_col_reduce_max8(fmaxf(s0, s2));
+          const float tm1 = ds_col_reduce_max8(fmaxf(s1, s3));
+          const float mn0 = fmaxf(m_i[mt][0], tm0);
+          const float mn1 = fmaxf(m_i[mt][1], tm1);
+          const float ms0 = (mn0 == kDsNegInf) ? 0.0f : mn0;
+          const float ms1 = (mn1 == kDsNegInf) ? 0.0f : mn1;
+          const float p0 = ds_ex2_approx(s0 - ms0);
+          const float p1 = ds_ex2_approx(s1 - ms1);
+          const float p2 = ds_ex2_approx(s2 - ms0);
+          const float p3 = ds_ex2_approx(s3 - ms1);
+          const float sum0 = ds_col_reduce_sum8(p0 + p2);
+          const float sum1 = ds_col_reduce_sum8(p1 + p3);
+          if (gid == 0) {
+            smem.m[0][m0] = tm0;
+            smem.m[0][m1] = tm1;
+            smem.l[0][m0] = sum0;
+            smem.l[0][m1] = sum1;
+          }
+          smem.p[m0][gid] = __float2bfloat16_rn(p0);
+          smem.p[m1][gid] = __float2bfloat16_rn(p1);
+          smem.p[m0][gid + 8] = __float2bfloat16_rn(p2);
+          smem.p[m1][gid + 8] = __float2bfloat16_rn(p3);
+        }
       }
     }
     __syncthreads();
 
 #pragma unroll
-    for (int mt = 0; mt < 3; ++mt) {
+    for (int mt = 0; mt < kDsMT; ++mt) {
       const int m0 = mt * 8 + tig * 2;
       const int m1 = m0 + 1;
       const float tm0 = smem.m[0][m0];
@@ -707,9 +799,9 @@ __device__ __forceinline__ void dspark_attn_split_sm120_impl(
     const int k1 = k0 + 1;
     const int k2 = k0 + 8;
     const int k3 = k2 + 1;
-    uint32_t b0[3], b1[3];
+    uint32_t b0[kDsMT], b1[kDsMT];
 #pragma unroll
-    for (int mt = 0; mt < 3; ++mt) {
+    for (int mt = 0; mt < kDsMT; ++mt) {
       const int m = mt * 8 + gid;
       b0[mt] = *reinterpret_cast<const uint32_t*>(&smem.p[m][k0]);
       b1[mt] = *reinterpret_cast<const uint32_t*>(&smem.p[m][k2]);
@@ -730,7 +822,7 @@ __device__ __forceinline__ void dspark_attn_split_sm120_impl(
       uint32_t a2 = static_cast<uint32_t>(lo_k2) | (static_cast<uint32_t>(lo_k3) << 16);
       uint32_t a3 = static_cast<uint32_t>(hi_k2) | (static_cast<uint32_t>(hi_k3) << 16);
 #pragma unroll
-      for (int mt = 0; mt < 3; ++mt) {
+      for (int mt = 0; mt < kDsMT; ++mt) {
         ds_mma_m16n8k16_bf16(acc[dt][mt], a0, a1, a2, a3, b0[mt], b1[mt]);
       }
     }
@@ -743,7 +835,7 @@ __device__ __forceinline__ void dspark_attn_split_sm120_impl(
   float (*smem_o)[kDsHeadDim] = reinterpret_cast<float (*)[kDsHeadDim]>(&smem.k[0][0]);
 
 #pragma unroll
-  for (int mt = 0; mt < 3; ++mt) {
+  for (int mt = 0; mt < kDsMT; ++mt) {
     const int m0 = mt * 8 + tig * 2;
     const int m1 = m0 + 1;
     const float inv0 = (l_i[mt][0] == 0.0f) ? 0.0f : (1.0f / l_i[mt][0]);
@@ -757,7 +849,7 @@ __device__ __forceinline__ void dspark_attn_split_sm120_impl(
       smem_o[m0][d1] = acc[dt][mt][2] * inv0;
       smem_o[m1][d1] = acc[dt][mt][3] * inv1;
     }
-    if (w == 0 && gid == 0) {
+    if (w == 0 && gid == 0 && (!kDsPadM || m0 < kDsM)) {
       const int tok0 = m0 / kDsGroup;
       const int tok1 = m1 / kDsGroup;
       const int h0 = kv_head * kDsGroup + (m0 - tok0 * kDsGroup);
@@ -767,7 +859,7 @@ __device__ __forceinline__ void dspark_attn_split_sm120_impl(
       if (q_start + tok0 < num_tokens) {
         LsePart[(static_cast<int64_t>(split) * num_tokens + (q_start + tok0)) * kDsHeads + h0] = lse0;
       }
-      if (q_start + tok1 < num_tokens) {
+      if ((!kDsPadM || m1 < kDsM) && q_start + tok1 < num_tokens) {
         LsePart[(static_cast<int64_t>(split) * num_tokens + (q_start + tok1)) * kDsHeads + h1] = lse1;
       }
     }
@@ -775,14 +867,14 @@ __device__ __forceinline__ void dspark_attn_split_sm120_impl(
   __syncthreads();
 
 #pragma unroll
-  for (int step = 0; step < 6; ++step) {
+  for (int step = 0; step < kDsOSteps; ++step) {
     const int idx = tid + step * kDsThreads;
     const int m = idx >> 5;
     const int d4 = (idx & 31) << 2;
     const int tok = m / kDsGroup;
     const int head = kv_head * kDsGroup + (m - tok * kDsGroup);
     const int token = q_start + tok;
-    if (token < num_tokens) {
+    if ((!kDsPadM || m < kDsM) && token < num_tokens) {
       const int64_t part = (static_cast<int64_t>(split) * num_tokens + token) * kDsHeads + head;
       *reinterpret_cast<float4*>(OPart + part * kDsHeadDim + d4) =
           *reinterpret_cast<const float4*>(&smem_o[m][d4]);
