@@ -83,6 +83,7 @@ def full_verify_splits(sms: int, ctas_per_sm: int) -> int:
 # chunks with more bulk keys than that skip the three stages and run kern_rel_full_bulk_m128_s3_over_sm103.
 TC_BULK = ARCH_DIR == "sm_103"
 TC_BULK_MODULES = ("bulk_attn_sm103", "rel_attn_full_sm103") if TC_BULK else ()
+TC_VERIFY_FULL_Q16_SMEM = 95744
 TC_BULK_SPLITS = 3
 TC_BULK_KEYS = 131072
 TC_BULK_MIN_TOKENS = 513
@@ -105,10 +106,20 @@ VERIFY_ATTN_ENTRIES: dict[int, dict[str, str]] = {
     },
     **{
         q: {
-            "full_split": f"kern_attn_full_verify_split_q{q}",
-            "full_split_o3": f"kern_attn_full_verify_split_q{q}" + ("_o3" if q >= 12 else ""),
+            "full_split": (
+                "kern_attn_full_verify_split_q16_tcgen05"
+                if TC_BULK and q == 16
+                else f"kern_attn_full_verify_split_q{q}"
+            ),
+            "full_split_o3": (
+                "kern_attn_full_verify_split_q16_tcgen05"
+                if TC_BULK and q == 16
+                else f"kern_attn_full_verify_split_q{q}" + ("_o3" if q >= 12 else "")
+            ),
             "full_combine": f"kern_attn_verify_combine_dyn_q{q}",
-            "swa_split": f"kern_attn_swa_verify_split_q{q}",
+            "swa_split": (
+                "kern_attn_swa_verify_split_q16_2wg" if q == 16 else f"kern_attn_swa_verify_split_q{q}"
+            ),
         }
         for q in (10, 12, 16)
     },
@@ -217,7 +228,8 @@ def register_modules(
         dsl = load_dsl(kernels_dir)
     suf = spec_suffix(block_size)
     spec_builds = (f"sconv{suf}", f"attn_prologue{suf}") if suf else ()
-    for mod_name in ("sconv", "attn_prologue", "rel_attn_sm120", "rel_verify_sm120", "bf16_gemv_sm120", *TC_BULK_MODULES, *spec_builds):
+    tc_verify = ("rel_verify_tcgen05_sm103",) if (TC_BULK and block_size == 16) else ()
+    for mod_name in ("sconv", "attn_prologue", "rel_attn_sm120", "rel_verify_sm120", "bf16_gemv_sm120", *TC_BULK_MODULES, *tc_verify, *spec_builds):
         cubin_path = kernels_dir / f"{mod_name}.cubin"
         modules[mod_name] = {
             "source": cubin_path.name,
@@ -519,7 +531,11 @@ def register_ops(
                             "grid": [538, 1, 1],
                             "block": [192, 1, 1],
                         },
-                        "kern_bf16_gemm_m16_sm120": {"entry": "kern_bf16_gemm_m16w_sm120"},
+                        "kern_bf16_gemm_m16_sm120": {
+                            "entry": "kern_bf16_qrgskv_m16_sm103",
+                            "grid": [538, 1, 1],
+                            "block": [192, 1, 1],
+                        },
                     },
                 )
             },
@@ -538,7 +554,11 @@ def register_ops(
                             "grid": [410, 1, 1],
                             "block": [288, 1, 1],
                         },
-                        "kern_bf16_gemm_m16_sm120": {"entry": "kern_bf16_gemm_m16w_sm120"},
+                        "kern_bf16_gemm_m16_sm120": {
+                            "entry": "kern_bf16_qrgs_m16_sm103",
+                            "grid": [410, 1, 1],
+                            "block": [288, 1, 1],
+                        },
                     },
                 )
             },
@@ -1432,8 +1452,9 @@ def register_ops(
     # Full Verify: SM120 CUDA 2-phase bulk+tail proportional dynamic split-KV + 4-warp float4 PDL combine.
     # Up to FULL_VERIFY_TABLE_SEQS seqs: one wave of split CTAs, balanced across sequences by KV pages.
     # Above: S splits per seq by FULL_VERIFY_SPLIT_BANDS (total_splits is a var expression, packed).
+    use_tcgen05_full = TC_BULK and block_size == 16
     single_splits = full_verify_splits(sms, FULL_VERIFY_CTAS_PER_SM[block_size])
-    table_splits = full_verify_splits(sms, 3)
+    table_splits = single_splits if use_tcgen05_full else full_verify_splits(sms, 3)
     full_verify_split_params = [
         "in buffer<bf16>", "in state", "in buffer<bf16>",
         "in buffer<i32>", "in buffer<i32>",
@@ -1448,11 +1469,12 @@ def register_ops(
 
     def full_verify_pair(entry: str, grid_x: Any, total: dict[str, Any], split_tail: str, when_cond: dict[str, Any]):
         split = {
-            "module": "rel_verify_sm120",
+            "module": "rel_verify_tcgen05_sm103" if use_tcgen05_full else "rel_verify_sm120",
             "entry": entry,
             "params": [*full_verify_split_params[:-1], split_tail],
             "grid": [grid_x, 8, 1],
-            "block": [128, 1, 1],
+            "block": [256, 1, 1] if use_tcgen05_full else [128, 1, 1],
+            **({"shared_mem": TC_VERIFY_FULL_Q16_SMEM} if use_tcgen05_full else {}),
             "pdl": True,
             "args": [
                 {"param": 0}, {"param": 1}, {"param": 2},
@@ -1575,18 +1597,20 @@ def register_ops(
         "i32", "f32", "f32", "i32", "i32",
     ]
     swa_verify_launches: list[dict[str, Any]] = []
-    swa_low_splits = (9, 8)
-    for num_splits, ring_splits, when_cond in (
-        (*swa_low_splits, {"var": "seqs", "max": 2}),
+    swa_split_block = 256 if block_size == 16 else 128
+    swa_bands = (
+        (9, 8, {"var": "seqs", "max": 2}),
         (5, 4, {"var": "seqs", "min": 3}),
-    ):
+    )
+    swa_max_splits = max(ns for ns, _, _ in swa_bands)
+    for num_splits, ring_splits, when_cond in swa_bands:
         swa_verify_launches.append(
             {
                 "module": "rel_verify_sm120",
                 "entry": verify_entries["swa_split"],
                 "params": swa_verify_split_params,
                 "grid": [num_splits, 8, "seqs"],
-                "block": [128, 1, 1],
+                "block": [swa_split_block, 1, 1],
                 "pdl": True,
                 "args": [
                     {"param": 0}, {"param": 1}, {"param": 2}, {"param": 3},
@@ -1618,8 +1642,8 @@ def register_ops(
         "params": swa_cur_if_params,
         "impl": {
             "scratch": {
-                "o_part": {"dtype": "f32", "shape": [swa_low_splits[0], "tokens", HEADS, HEAD_DIM]},
-                "lse_part": {"dtype": "f32", "shape": [swa_low_splits[0], "tokens", HEADS]},
+                "o_part": {"dtype": "f32", "shape": [swa_max_splits, "tokens", HEADS, HEAD_DIM]},
+                "lse_part": {"dtype": "f32", "shape": [swa_max_splits, "tokens", HEADS]},
             },
             "launches": swa_verify_launches,
         },

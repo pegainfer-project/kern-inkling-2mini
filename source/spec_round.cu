@@ -998,14 +998,17 @@ DEFINE_DS_COMBINE(4)
 DEFINE_DS_COMBINE(5)
 DEFINE_DS_COMBINE(7)
 DEFINE_DS_COMBINE(8)
+DEFINE_DS_COMBINE(9)
 DEFINE_DS_COMBINE(10)
 DEFINE_DS_COMBINE(14)
 DEFINE_DS_COMBINE(16)
 DEFINE_DS_COMBINE(17)
+DEFINE_DS_COMBINE(19)
 DEFINE_DS_COMBINE(20)
 DEFINE_DS_COMBINE(27)
 DEFINE_DS_COMBINE(28)
 DEFINE_DS_COMBINE(32)
+DEFINE_DS_COMBINE(38)
 DEFINE_DS_COMBINE(57)
 #undef DEFINE_DS_COMBINE
 
@@ -1065,3 +1068,45 @@ extern "C" __global__ void __launch_bounds__(kDsThreads, 3) kern_dspark_attn_rin
       cache_seq_stride, 0, 0, kDsRingSlotStride, 0, kDsRingVOffset,
       num_tokens, num_splits);
 }
+
+#if DSPARK_BLOCK == 16
+#include "dspark_paged_q16_tcgen05.cuh"
+
+extern "C" __global__ void __launch_bounds__(256, 2) kern_dspark_attn_paged_split_q16_tcgen05(
+    const bf16* __restrict__ Q,
+    const bf16* __restrict__ K,
+    const bf16* __restrict__ V,
+    const uint8_t* __restrict__ Cache,
+    const int32_t* __restrict__ BlockTable,
+    const int32_t* __restrict__ Lengths,
+    float* __restrict__ OPart,
+    float* __restrict__ LsePart,
+    float k_scale,
+    float v_scale,
+    float softmax_scale,
+    int64_t stride_q_t,
+    int64_t stride_k_t,
+    int64_t stride_v_t,
+    int64_t stride_bt,
+    int64_t kv_layer_offset,
+    int64_t kv_page_stride,
+    int64_t kv_slot_stride,
+    int64_t kv_head_stride,
+    int64_t kv_v_offset,
+    int num_tokens,
+    int num_splits) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+  dspark_attn_paged_q16_tcgen05_impl(
+      Q, K, V, Cache, BlockTable, Lengths, OPart, LsePart,
+      k_scale, v_scale, softmax_scale, stride_q_t, stride_k_t, stride_v_t,
+      stride_bt, kv_layer_offset, kv_page_stride, kv_slot_stride, kv_head_stride,
+      kv_v_offset, num_tokens, num_splits);
+#else
+  (void)Q; (void)K; (void)V; (void)Cache; (void)BlockTable; (void)Lengths;
+  (void)OPart; (void)LsePart; (void)k_scale; (void)v_scale; (void)softmax_scale;
+  (void)stride_q_t; (void)stride_k_t; (void)stride_v_t; (void)stride_bt;
+  (void)kv_layer_offset; (void)kv_page_stride; (void)kv_slot_stride;
+  (void)kv_head_stride; (void)kv_v_offset; (void)num_tokens; (void)num_splits;
+#endif
+}
+#endif

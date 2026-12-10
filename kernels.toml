@@ -44,7 +44,7 @@ flags = "strict_fp32"
 includes = []
 
 [kernels."loop_ctrl_gemm"]
-sha256 = "1fe66abf11b56c910b3ace1197909162a5710c8469a33ef2885b35fa38242f82"
+sha256 = "18c8e59c61f78e42422f2ff06053d0b7e42e81bcebc029137ffadb8f595897b0"
 milestone = "M1"
 source = "source/loop_ctrl_gemm.cu"
 flags = "plain"
@@ -171,9 +171,16 @@ flags = "plain"
 includes = []
 
 [kernels."rel_verify_sm120"]
-sha256 = "4fbf1ab2bfdee6915b609841a5248f6be132a777b74999e333b99d413e6e3780"
+sha256 = "d4a65118156a80cad8b3a0c1e333796cfd8281f6ece7021c2b4a2d4207195785"
 milestone = "M3"
 source = "source/rel_verify_sm120.cu"
+flags = "plain"
+includes = []
+
+[kernels."rel_verify_tcgen05_sm103"]
+sha256 = "1c0d61d0b322b2aa313957d4ca816028ca336c4a2069ddae42a090e5c1e9b15d"
+milestone = "M3"
+source = "source/rel_verify_tcgen05_sm103.cu"
 flags = "plain"
 includes = []
 
@@ -192,7 +199,7 @@ flags = "fmha_sm103"
 includes = ["fmha_sm103"]
 
 [kernels."bf16_gemv_sm120"]
-sha256 = "c1bb5da40f58fb028061164335e3fd47ba1428da912745c7348d112c45ab0404"
+sha256 = "71c995e55773e307bb61488e4a8bfe0bfb0127b2a833eca3a0965ba9aebba49e"
 milestone = "M3"
 source = "source/bf16_gemv_sm120.cu"
 flags = "plain"
@@ -214,14 +221,14 @@ flags = "plain"
 includes = []
 
 [kernels."spec_round"]
-sha256 = "6da1750d112f337b2f03ad9a53f65138d4b17ce19bbe812e06e1b34c0fc9f111"
+sha256 = "dc7f90f5db8e8464bc3f7382373aa715e4548de299ade42b22618e372837eb3c"
 milestone = "M4"
 source = "source/spec_round.cu"
 flags = "plain"
 includes = []
 
 [kernels."spec_round_b10"]
-sha256 = "e5909eda7e8e4e1e4813dc2740af7bde6c86b0375f91bcebd3e2cdb00fdb4bfb"
+sha256 = "a06f2e0220168e987cb876aa5d813fef8d6a227061b0fd5b4f90b4057d2f05f4"
 milestone = "M4"
 source = "source/spec_round.cu"
 flags = "plain"
@@ -229,7 +236,7 @@ includes = []
 defines = { DSPARK_BLOCK = 10 }
 
 [kernels."spec_round_b12"]
-sha256 = "1b784231dff5b21db66263da02267543de9545d852288f0c78fdda165a169b6c"
+sha256 = "4d9026c8344a72acb904a23fc448458c99777a5de22e6d76920a34a2fca3a260"
 milestone = "M4"
 source = "source/spec_round.cu"
 flags = "plain"
@@ -237,7 +244,7 @@ includes = []
 defines = { DSPARK_BLOCK = 12 }
 
 [kernels."spec_round_b16"]
-sha256 = "e1fac023ecdaaa4b26ea8f8c0a63dc321220207c74b46b2a4913614c6f81719c"
+sha256 = "441a7a26a8f55196b93122fe47f488a24a93a68e2d2996ef9affe98e194d6ee3"
 milestone = "M4"
 source = "source/spec_round.cu"
 flags = "plain"

@@ -184,16 +184,27 @@ __device__ __forceinline__ void run_ctrl_s3_reduce(
   pdl_launch_dependents();
 
   __shared__ alignas(16) bf16 s_h[M_LE_8 ? 8 : 16][kSmemPitch];
-  const int total_elems = T * kCtrlRank;
-  const float* hp_base = h_part + static_cast<int64_t>(s * SPLIT_K) * total_elems;
+  const int total_vec4 = T * (kCtrlRank / 4);
+  const float4* hp_v4 = reinterpret_cast<const float4*>(
+      h_part + static_cast<int64_t>(s * SPLIT_K) * (T * kCtrlRank));
 
-  for (int idx = tid; idx < total_elems; idx += kThreads) {
-    float sum = 0.0f;
+  for (int vidx = tid; vidx < total_vec4; vidx += kThreads) {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
 #pragma unroll
     for (int ks = 0; ks < SPLIT_K; ++ks) {
-      sum += hp_base[ks * total_elems + idx];
+      const float4 v = hp_v4[ks * total_vec4 + vidx];
+      s0 += v.x;
+      s1 += v.y;
+      s2 += v.z;
+      s3 += v.w;
     }
-    s_h[idx >> 6][idx & 63] = __float2bfloat16_rn(sum);
+    const int row = vidx >> 4;
+    const int col = (vidx & 15) << 2;
+    const __nv_bfloat162 b01 = __floats2bfloat162_rn(s0, s1);
+    const __nv_bfloat162 b23 = __floats2bfloat162_rn(s2, s3);
+    *reinterpret_cast<uint2*>(&s_h[row][col]) = make_uint2(
+        *reinterpret_cast<const uint32_t*>(&b01),
+        *reinterpret_cast<const uint32_t*>(&b23));
   }
   __syncthreads();
 

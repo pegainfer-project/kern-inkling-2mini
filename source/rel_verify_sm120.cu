@@ -849,6 +849,28 @@ extern "C" __global__ void __launch_bounds__(32) kern_attn_verify_combine_dyn_q1
 #include "rel_verify_combine_dyn_body.cuh"
 }
 
+#include "rel_verify_q16_2wg.cuh"
+
+extern "C" __global__ void __launch_bounds__(kThreads2wg, 2) kern_attn_swa_verify_split_q16_2wg(
+    const bf16* __restrict__ Q,
+    const uint8_t* __restrict__ SeqState,
+    const uint8_t* __restrict__ KCur,
+    const uint8_t* __restrict__ VCur,
+    const bf16* __restrict__ Rel,
+    const int32_t* __restrict__ Lines,
+    const int32_t* __restrict__ SeqLens,
+    float* __restrict__ OPart,
+    float* __restrict__ LsePart,
+    int num_tokens,
+    float sm_scale,
+    float v_scale,
+    int num_splits,
+    int ring_splits) {
+  rel_verify_swa_q16_2wg_impl(
+      Q, SeqState, KCur, VCur, Rel, Lines, SeqLens, OPart, LsePart,
+      num_tokens, sm_scale, v_scale, num_splits, ring_splits);
+}
+
 // ---------------------------------------------------------------------------
 // 4. Fast 1-Warp Float4 Static Split-KV Combine + Gate + Sink Epilogue (SM120)
 // Grid: [num_tokens, 24 (heads), 1], Block: [32, 1, 1]

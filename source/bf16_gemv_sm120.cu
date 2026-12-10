@@ -964,16 +964,29 @@ __device__ __forceinline__ void run_nr2_1pipe_pdl(
     float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-    for (int k = k0; k < K; k += K_STEP) {
-      const int kn = k + K_STEP;
-      u32x8 w0_nxt = (w0_ok && kn < K) ? ld_w_v8(w0_base + kn) : u32x8{};
-      u32x8 w1_nxt = (w1_ok && kn < K) ? ld_w_v8(w0_base + row8_stride + kn) : u32x8{};
-      u32x8 x0 = x0_ok ? ld_x_v8(x0_row + k) : u32x8{};
-      u32x8 x1 = x1_ok ? ld_x_v8(x1_row + k) : u32x8{};
-      mma_v8_step(acc0, x0, x1, w0_cur);
-      mma_v8_step(acc1, x0, x1, w1_cur);
-      w0_cur = w0_nxt;
-      w1_cur = w1_nxt;
+    if constexpr (M_LE_8) {
+      for (int k = k0; k < K; k += K_STEP) {
+        const int kn = k + K_STEP;
+        u32x8 w0_nxt = (w0_ok && kn < K) ? ld_w_v8(w0_base + kn) : u32x8{};
+        u32x8 w1_nxt = (w1_ok && kn < K) ? ld_w_v8(w0_base + row8_stride + kn) : u32x8{};
+        u32x8 x0 = x0_ok ? ld_x_v8(x0_row + k) : u32x8{};
+        u32x8 x1 = {};
+        mma_v8_step(acc0, x0, x1, w0_cur);
+        mma_v8_step(acc1, x0, x1, w1_cur);
+        w0_cur = w0_nxt;
+        w1_cur = w1_nxt;
+      }
+    } else {
+#pragma unroll 1
+      for (int k = k0; k < K; k += K_STEP) {
+        const int kn = k + K_STEP;
+        u32x8 x0 = x0_ok ? ld_x_v8(x0_row + k) : u32x8{};
+        u32x8 x1 = x1_ok ? ld_x_v8(x1_row + k) : u32x8{};
+        mma_v8_step(acc0, x0, x1, w0_cur);
+        w0_cur = (w0_ok && kn < K) ? ld_w_v8(w0_base + kn) : u32x8{};
+        mma_v8_step(acc1, x0, x1, w1_cur);
+        w1_cur = (w1_ok && kn < K) ? ld_w_v8(w0_base + row8_stride + kn) : u32x8{};
+      }
     }
 
     if (warp > 0) {
@@ -1081,6 +1094,14 @@ extern "C" __global__ __launch_bounds__(288, 3) void kern_bf16_qrgs_m8_sm103(
   run_nr2_1pipe_pdl<9, true>(A, W, C, M, N, K);
 }
 
+extern "C" __global__ __launch_bounds__(288, 3) void kern_bf16_qrgs_m16_sm103(
+    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* __restrict__ W,
+    __nv_bfloat16* __restrict__ C,
+    int M, int N, int K) {
+  run_nr2_1pipe_pdl<9, false>(A, W, C, M, N, K);
+}
+
 // qrgskv (N=8600, K=2304): Grid [538, 1, 1], Block [192, 1, 1] (WARPS_K=6, NR=2, 1 wave <= 608)
 extern "C" __global__ __launch_bounds__(192, 4) void kern_bf16_qrgskv_m8_sm103(
     const __nv_bfloat16* __restrict__ A,
@@ -1088,4 +1109,12 @@ extern "C" __global__ __launch_bounds__(192, 4) void kern_bf16_qrgskv_m8_sm103(
     __nv_bfloat16* __restrict__ C,
     int M, int N, int K) {
   run_nr2_1pipe_pdl<6, true>(A, W, C, M, N, K);
+}
+
+extern "C" __global__ __launch_bounds__(192, 4) void kern_bf16_qrgskv_m16_sm103(
+    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* __restrict__ W,
+    __nv_bfloat16* __restrict__ C,
+    int M, int N, int K) {
+  run_nr2_1pipe_pdl<6, false>(A, W, C, M, N, K);
 }

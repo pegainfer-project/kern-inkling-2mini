@@ -1743,10 +1743,10 @@ def register_ops(
                         },
                         {
                             "module": "spec_state_commit",
-                            "entry": "kern_dspark_proj_fp8_m16_w9_sm103",
+                            "entry": "kern_dspark_lm_head_fp8_m16_sm120",
                             "params": _fp8_lm_head_params,
-                            "grid": [456, 1, 1],
-                            "block": [288, 1, 1],
+                            "grid": [608, 1, 1],
+                            "block": [256, 1, 1],
                             "pdl": True,
                             "args": _p7,
                             "when": {"var": "tokens", "min": 9, "max": 16},
@@ -2751,25 +2751,42 @@ def register_ops(
         ]
         comb_params = ["in buffer<f32>", "in buffer<f32>", "out buffer<bf16>", "i32"]
         launches = []
+        use_tcgen05_paged = (ARCH_DIR == "sm_103") and sms >= 152 and block == 16
         paged_bands = (
-            (57, {"var": "seqs", "max": 1}),
-            (28, {"var": "seqs", "min": 2, "max": 2}),
-            (14, {"var": "seqs", "min": 3, "max": 4}),
-            (7, {"var": "seqs", "min": 5}),
-        ) if sms >= 152 else (
-            (27, {"var": "seqs", "max": 1}),
-            (20, {"var": "seqs", "min": 2, "max": 2}),
-            (10, {"var": "seqs", "min": 3, "max": 4}),
-            (5, {"var": "seqs", "min": 5}),
+            (
+                (38, {"var": "seqs", "max": 1}),
+                (19, {"var": "seqs", "min": 2, "max": 2}),
+                (9, {"var": "seqs", "min": 3, "max": 4}),
+                (4, {"var": "seqs", "min": 5}),
+            )
+            if use_tcgen05_paged
+            else (
+                (57, {"var": "seqs", "max": 1}),
+                (28, {"var": "seqs", "min": 2, "max": 2}),
+                (14, {"var": "seqs", "min": 3, "max": 4}),
+                (7, {"var": "seqs", "min": 5}),
+            )
+            if sms >= 152
+            else (
+                (27, {"var": "seqs", "max": 1}),
+                (20, {"var": "seqs", "min": 2, "max": 2}),
+                (10, {"var": "seqs", "min": 3, "max": 4}),
+                (5, {"var": "seqs", "min": 5}),
+            )
         )
         for s_cnt, when_cond in paged_bands:
             launches.append(
                 {
                     "module": spec_round_mod,
-                    "entry": "kern_dspark_attn_paged_split_sm120",
+                    "entry": (
+                        "kern_dspark_attn_paged_split_q16_tcgen05"
+                        if use_tcgen05_paged
+                        else "kern_dspark_attn_paged_split_sm120"
+                    ),
                     "params": split_params,
                     "grid": [s_cnt, DSPARK_KV_HEADS, "seqs"],
-                    "block": [128, 1, 1],
+                    "block": [256, 1, 1] if use_tcgen05_paged else [128, 1, 1],
+                    **({"shared_mem": 81920} if use_tcgen05_paged else {}),
                     "args": [
                         p(0), p(1), p(2), p(3), p(4), p(5),
                         scr("o_part"), scr("lse_part"),
