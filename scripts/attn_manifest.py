@@ -83,6 +83,7 @@ def full_verify_splits(sms: int, ctas_per_sm: int) -> int:
 # chunks with more bulk keys than that skip the three stages and run kern_rel_full_bulk_m128_s3_over_sm103.
 TC_BULK = ARCH_DIR == "sm_103"
 TC_BULK_MODULES = ("bulk_attn_sm103", "rel_attn_full_sm103") if TC_BULK else ()
+TC_VERIFY_FULL_Q16_SMEM = 95744
 TC_BULK_SPLITS = 3
 TC_BULK_KEYS = 131072
 TC_BULK_MIN_TOKENS = 513
@@ -105,10 +106,20 @@ VERIFY_ATTN_ENTRIES: dict[int, dict[str, str]] = {
     },
     **{
         q: {
-            "full_split": f"kern_attn_full_verify_split_q{q}",
-            "full_split_o3": f"kern_attn_full_verify_split_q{q}" + ("_o3" if q >= 12 else ""),
+            "full_split": (
+                "kern_attn_full_verify_split_q16_tcgen05"
+                if TC_BULK and q == 16
+                else f"kern_attn_full_verify_split_q{q}"
+            ),
+            "full_split_o3": (
+                "kern_attn_full_verify_split_q16_tcgen05"
+                if TC_BULK and q == 16
+                else f"kern_attn_full_verify_split_q{q}" + ("_o3" if q >= 12 else "")
+            ),
             "full_combine": f"kern_attn_verify_combine_dyn_q{q}",
-            "swa_split": f"kern_attn_swa_verify_split_q{q}",
+            "swa_split": (
+                "kern_attn_swa_verify_split_q16_2wg" if q == 16 else f"kern_attn_swa_verify_split_q{q}"
+            ),
         }
         for q in (10, 12, 16)
     },
@@ -217,7 +228,8 @@ def register_modules(
         dsl = load_dsl(kernels_dir)
     suf = spec_suffix(block_size)
     spec_builds = (f"sconv{suf}", f"attn_prologue{suf}") if suf else ()
-    for mod_name in ("sconv", "attn_prologue", "rel_attn_sm120", "rel_verify_sm120", "bf16_gemv_sm120", *TC_BULK_MODULES, *spec_builds):
+    tc_verify = ("rel_verify_tcgen05_sm103",) if (TC_BULK and block_size == 16) else ()
+    for mod_name in ("sconv", "attn_prologue", "rel_attn_sm120", "rel_verify_sm120", "bf16_gemv_sm120", *TC_BULK_MODULES, *tc_verify, *spec_builds):
         cubin_path = kernels_dir / f"{mod_name}.cubin"
         modules[mod_name] = {
             "source": cubin_path.name,
@@ -490,16 +502,88 @@ def register_ops(
             },
         },
     )
-    # Same as m3_gemm_bf16 except 9..16 rows use the 16-wide N tile (large-N fused q/r/gate/sink/k/v projections).
+    # Wave-matched GB300 1-wave BF16 attention projections for round/decode (M<=16).
+    def _replace_launches(base_launches: list[dict[str, Any]], overrides: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        return [{**l, **overrides[l["entry"]]} if l.get("entry") in overrides else l for l in base_launches]
+
     ops.setdefault(
         "m3_gemm_bf16_wide",
         {
             "params": ops["m3_gemm_bf16"]["params"],
             "impl": {
-                "launches": [
-                    {**l, "entry": "kern_bf16_gemm_m16w_sm120"} if l["entry"] == "kern_bf16_gemm_m16_sm120" else l
-                    for l in ops["m3_gemm_bf16"]["impl"]["launches"]
-                ]
+                "launches": _replace_launches(
+                    ops["m3_gemm_bf16"]["impl"]["launches"],
+                    {"kern_bf16_gemm_m16_sm120": {"entry": "kern_bf16_gemm_m16w_sm120"}},
+                )
+            },
+        },
+    )
+    ops.setdefault(
+        "m3_gemm_bf16_qrgskv",
+        {
+            "params": ops["m3_gemm_bf16"]["params"],
+            "impl": {
+                "launches": _replace_launches(
+                    ops["m3_gemm_bf16"]["impl"]["launches"],
+                    {
+                        "kern_bf16_gemm_m8_sm120": {
+                            "entry": "kern_bf16_qrgskv_m8_sm103",
+                            "grid": [538, 1, 1],
+                            "block": [192, 1, 1],
+                        },
+                        "kern_bf16_gemm_m16_sm120": {
+                            "entry": "kern_bf16_qrgskv_m16_sm103",
+                            "grid": [538, 1, 1],
+                            "block": [192, 1, 1],
+                        },
+                    },
+                )
+            },
+        },
+    )
+    ops.setdefault(
+        "m3_gemm_bf16_qrgs",
+        {
+            "params": ops["m3_gemm_bf16"]["params"],
+            "impl": {
+                "launches": _replace_launches(
+                    ops["m3_gemm_bf16"]["impl"]["launches"],
+                    {
+                        "kern_bf16_gemm_m8_sm120": {
+                            "entry": "kern_bf16_qrgs_m8_sm103",
+                            "grid": [410, 1, 1],
+                            "block": [288, 1, 1],
+                        },
+                        "kern_bf16_gemm_m16_sm120": {
+                            "entry": "kern_bf16_qrgs_m16_sm103",
+                            "grid": [410, 1, 1],
+                            "block": [288, 1, 1],
+                        },
+                    },
+                )
+            },
+        },
+    )
+    ops.setdefault(
+        "m3_gemm_bf16_oproj",
+        {
+            "params": ops["m3_gemm_bf16"]["params"],
+            "impl": {
+                "launches": _replace_launches(
+                    ops["m3_gemm_bf16"]["impl"]["launches"],
+                    {
+                        "kern_bf16_gemm_m8_sm120": {
+                            "entry": "kern_bf16_oproj_m8_sm103",
+                            "grid": [288, 1, 1],
+                            "block": [512, 1, 1],
+                        },
+                        "kern_bf16_gemm_m16_sm120": {
+                            "entry": "kern_bf16_oproj_m16_sm103",
+                            "grid": [288, 1, 1],
+                            "block": [512, 1, 1],
+                        },
+                    },
+                )
             },
         },
     )
@@ -534,17 +618,17 @@ def register_ops(
                     },
                     {
                         "module": "bf16_gemv_sm120",
-                        "entry": "kern_bf16_gemm_pair_m8_sm120",
+                        "entry": "kern_bf16_gemm_pair_m8_sm103",
                         "grid": [128, 2, 1],
-                        "block": [256, 1, 1],
+                        "block": [384, 1, 1],
                         "pdl": True,
                         "when": {"var": "tokens", "min": 2, "max": 8},
                     },
                     {
                         "module": "bf16_gemv_sm120",
-                        "entry": "kern_bf16_gemm_pair_m16_sm120",
+                        "entry": "kern_bf16_gemm_pair_m16_sm103",
                         "grid": [128, 2, 1],
-                        "block": [256, 1, 1],
+                        "block": [384, 1, 1],
                         "pdl": True,
                         "when": {"var": "tokens", "min": 9, "max": 16},
                     },
@@ -708,6 +792,7 @@ def register_ops(
                         ],
                         "grid": ["seqs", grid_y, 1],
                         "block": [128, 1, 1],
+                        "pdl": True,
                         "args": [
                             {"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 4},
                             {"param": 5}, {"param": 6}, _i32(c_width), {"param": 7}, {"param": 8},
@@ -732,6 +817,7 @@ def register_ops(
                         ],
                         "grid": ["tokens", grid_y, 1],
                         "block": [128, 1, 1],
+                        "pdl": True,
                         "args": [
                             {"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 4},
                             {"param": 5}, {"param": 6}, {"param": 7}, _i32(c_width),
@@ -799,6 +885,7 @@ def register_ops(
                     ],
                     "grid": ["seqs", 3, 1],
                     "block": [128, 1, 1],
+                    "pdl": True,
                     "args": [
                         {"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 4},
                         {"param": 5}, {"param": 6}, {"param": 7}, {"param": 8}, _i32(2304),
@@ -826,6 +913,7 @@ def register_ops(
                     ],
                     "grid": ["tokens", 3, 1],
                     "block": [128, 1, 1],
+                    "pdl": True,
                     "args": [
                         {"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 4},
                         {"param": 5}, {"param": 6}, {"param": 7}, {"param": 8}, {"param": 9},
@@ -873,6 +961,7 @@ def register_ops(
                     ],
                     "grid": ["seqs", 1, 1],
                     "block": [128, 1, 1],
+                    "pdl": True,
                 }
             ]
         },
@@ -894,6 +983,80 @@ def register_ops(
                     ],
                     "grid": ["tokens", 1, 1],
                     "block": [128, 1, 1],
+                    "pdl": True,
+                }
+            ]
+        },
+    }
+    ops["moe_combine_sconv_mlp_verify"] = {
+        "params": [
+            "in buffer<bf16>", "in buffer<i32>", "in buffer<bf16>", "in state", "in buffer<i32>",
+            "in buffer<i64>", "in buffer<i32>", "out buffer<bf16>", "out buffer<bf16>",
+            "in buffer<bf16>", "in buffer<bf16>", "i64", "i64", "i32", "i32",
+        ],
+        "impl": {
+            "launches": [
+                {
+                    "module": f"sconv{suf}",
+                    "entry": "kern_moe_combine_sconv_mlp_verify",
+                    "params": [
+                        "in buffer<bf16>", "in buffer<i32>", "in buffer<bf16>", "in state", "in buffer<i32>",
+                        "in buffer<i64>", "in buffer<i32>", "out buffer<bf16>", "out buffer<bf16>",
+                        "in buffer<bf16>", "in buffer<bf16>", "i64", "i64", "i32", "i32",
+                    ],
+                    "grid": ["seqs", 36, 1],
+                    "block": [block_size * 8, 1, 1],
+                    "pdl": True,
+                }
+            ]
+        },
+    }
+    ops["sconv_static_1024_pair_verify"] = {
+        "params": [
+            "in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>",
+            "in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>",
+            "in state", "in buffer<i32>", "in buffer<i64>", "in buffer<i32>", "out buffer<bf16>",
+            "i32", "i32", "i64", "i64", "i64", "i32", "i32",
+        ],
+        "impl": {
+            "launches": [
+                {
+                    "module": f"sconv{suf}",
+                    "entry": "kern_sconv_static_1024_pair_verify",
+                    "params": [
+                        "in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>",
+                        "in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>",
+                        "in state", "in buffer<i32>", "in buffer<i64>", "in buffer<i32>", "out buffer<bf16>",
+                        "i32", "i32", "i64", "i64", "i64", "i32", "i32",
+                    ],
+                    "grid": ["tokens", 2, 1],
+                    "block": [128, 1, 1],
+                    "pdl": True,
+                }
+            ]
+        },
+    }
+    ops["sconv_dynamic_pair_verify"] = {
+        "params": [
+            "in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>",
+            "in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>",
+            "in state", "in buffer<i32>", "in buffer<i64>", "in buffer<i32>", "out buffer<bf16>",
+            "i32", "i32", "i64", "i64", "i64", "i32", "i32",
+        ],
+        "impl": {
+            "launches": [
+                {
+                    "module": f"sconv{suf}",
+                    "entry": "kern_sconv_dynamic_pair_verify",
+                    "params": [
+                        "in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>",
+                        "in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>",
+                        "in state", "in buffer<i32>", "in buffer<i64>", "in buffer<i32>", "out buffer<bf16>",
+                        "i32", "i32", "i64", "i64", "i64", "i32", "i32",
+                    ],
+                    "grid": ["tokens", 2, 1],
+                    "block": [128, 1, 1],
+                    "pdl": True,
                 }
             ]
         },
@@ -1289,8 +1452,9 @@ def register_ops(
     # Full Verify: SM120 CUDA 2-phase bulk+tail proportional dynamic split-KV + 4-warp float4 PDL combine.
     # Up to FULL_VERIFY_TABLE_SEQS seqs: one wave of split CTAs, balanced across sequences by KV pages.
     # Above: S splits per seq by FULL_VERIFY_SPLIT_BANDS (total_splits is a var expression, packed).
+    use_tcgen05_full = TC_BULK and block_size == 16
     single_splits = full_verify_splits(sms, FULL_VERIFY_CTAS_PER_SM[block_size])
-    table_splits = full_verify_splits(sms, 3)
+    table_splits = single_splits if use_tcgen05_full else full_verify_splits(sms, 3)
     full_verify_split_params = [
         "in buffer<bf16>", "in state", "in buffer<bf16>",
         "in buffer<i32>", "in buffer<i32>",
@@ -1305,11 +1469,12 @@ def register_ops(
 
     def full_verify_pair(entry: str, grid_x: Any, total: dict[str, Any], split_tail: str, when_cond: dict[str, Any]):
         split = {
-            "module": "rel_verify_sm120",
+            "module": "rel_verify_tcgen05_sm103" if use_tcgen05_full else "rel_verify_sm120",
             "entry": entry,
             "params": [*full_verify_split_params[:-1], split_tail],
             "grid": [grid_x, 8, 1],
-            "block": [128, 1, 1],
+            "block": [256, 1, 1] if use_tcgen05_full else [128, 1, 1],
+            **({"shared_mem": TC_VERIFY_FULL_Q16_SMEM} if use_tcgen05_full else {}),
             "pdl": True,
             "args": [
                 {"param": 0}, {"param": 1}, {"param": 2},
@@ -1432,17 +1597,20 @@ def register_ops(
         "i32", "f32", "f32", "i32", "i32",
     ]
     swa_verify_launches: list[dict[str, Any]] = []
-    for num_splits, ring_splits, when_cond in (
+    swa_split_block = 256 if block_size == 16 else 128
+    swa_bands = (
         (9, 8, {"var": "seqs", "max": 2}),
         (5, 4, {"var": "seqs", "min": 3}),
-    ):
+    )
+    swa_max_splits = max(ns for ns, _, _ in swa_bands)
+    for num_splits, ring_splits, when_cond in swa_bands:
         swa_verify_launches.append(
             {
                 "module": "rel_verify_sm120",
                 "entry": verify_entries["swa_split"],
                 "params": swa_verify_split_params,
                 "grid": [num_splits, 8, "seqs"],
-                "block": [128, 1, 1],
+                "block": [swa_split_block, 1, 1],
                 "pdl": True,
                 "args": [
                     {"param": 0}, {"param": 1}, {"param": 2}, {"param": 3},
@@ -1474,8 +1642,8 @@ def register_ops(
         "params": swa_cur_if_params,
         "impl": {
             "scratch": {
-                "o_part": {"dtype": "f32", "shape": [9, "tokens", HEADS, HEAD_DIM]},
-                "lse_part": {"dtype": "f32", "shape": [9, "tokens", HEADS]},
+                "o_part": {"dtype": "f32", "shape": [swa_max_splits, "tokens", HEADS, HEAD_DIM]},
+                "lse_part": {"dtype": "f32", "shape": [swa_max_splits, "tokens", HEADS]},
             },
             "launches": swa_verify_launches,
         },
@@ -1623,6 +1791,37 @@ def emit_sconv_kv(
             ],
         })
 
+    if mode == "round":
+        stream_off_k = visit_idx * SCONV_VISIT_BYTES + SCONV_STREAM_OFFSETS["k"]
+        stream_off_v = visit_idx * SCONV_VISIT_BYTES + SCONV_STREAM_OFFSETS["v"]
+        raw_col_k = SCONV_RAW_COL_OFFSETS["k"]
+        raw_col_v = SCONV_RAW_COL_OFFSETS["v"]
+        if is_local:
+            calls.append({
+                "label": f"v{visit_idx}.kv_sconv.verify",
+                "op": "sconv_static_1024_pair_verify",
+                "args": [
+                    k_in, _b(f"model.llm.layers.{phys_idx}.attn.k_sconv.weight"), k_out,
+                    v_in, _b(f"model.llm.layers.{phys_idx}.attn.v_sconv.weight"), v_out,
+                    _s("seq_state"), _b(lines_buf), _b(positions_buf), _b(valid_buf), _b("sconv.verify_raw"),
+                    _i32(stride_k), _i32(stride_v), _i64(stream_off_k), _i64(stream_off_v),
+                    _i64(raw_base), _i32(raw_col_k), _i32(raw_col_v),
+                ],
+            })
+        else:
+            calls.append({
+                "label": f"v{visit_idx}.kv_sconv.verify",
+                "op": "sconv_dynamic_pair_verify",
+                "args": [
+                    k_in, _b(f"model.llm.layers.{phys_idx}.attn.k_sconv.static_w"), _b("sconv.dyn_k"), k_out,
+                    v_in, _b(f"model.llm.layers.{phys_idx}.attn.v_sconv.static_w"), _b("sconv.dyn_v"), v_out,
+                    _s("seq_state"), _b(lines_buf), _b(positions_buf), _b(valid_buf), _b("sconv.verify_raw"),
+                    _i32(stride_k), _i32(stride_v), _i64(stream_off_k), _i64(stream_off_v),
+                    _i64(raw_base), _i32(raw_col_k), _i32(raw_col_v),
+                ],
+            })
+        return
+
     for stream, x_in, x_src, out_buf, stride in (
         ("k", k_in, x_k, k_out, stride_k),
         ("v", v_in, x_v, v_out, stride_v),
@@ -1749,6 +1948,7 @@ def emit_sconv_mlp(
     positions_buf: str = "positions",
     valid_buf: str = "valid",
     lines_buf: str = "seq_state.lines",
+    fused_moe: tuple[dict[str, Any], dict[str, Any]] | None = None,
 ) -> None:
     """Emit mlp_sconv with fused (residual + addend) + y epilogue."""
     w_buf = _b(f"model.llm.layers.{phys_idx}.mlp_sconv.weight")
@@ -1775,11 +1975,23 @@ def emit_sconv_mlp(
         })
     elif mode == "round":
         raw_base = visit_idx * max_seqs * block_size * SCONV_RAW_ROW_ELEMS
-        calls.append({
-            "label": f"v{visit_idx}.mlp_sconv.verify",
-            "op": "sconv_mlp_verify",
-            "args": [moe_out, w_buf, _s("seq_state"), _b(lines_buf), _b(positions_buf), _b(valid_buf), out, _b("sconv.verify_raw"), res_arg, addend, _i32(stride_x), _i64(stream_off), _i64(raw_base), _i32(SCONV_RAW_COL_OFFSETS["mlp"]), _i32(has_res)],
-        })
+        if fused_moe is not None:
+            down_bf16, src2dst = fused_moe
+            calls.append({
+                "label": f"v{visit_idx}.mlp_sconv.verify",
+                "op": "moe_combine_sconv_mlp_verify",
+                "args": [
+                    down_bf16, src2dst, w_buf, _s("seq_state"), _b(lines_buf), _b(positions_buf), _b(valid_buf),
+                    out, _b("sconv.verify_raw"), res_arg, addend,
+                    _i64(stream_off), _i64(raw_base), _i32(SCONV_RAW_COL_OFFSETS["mlp"]), _i32(has_res),
+                ],
+            })
+        else:
+            calls.append({
+                "label": f"v{visit_idx}.mlp_sconv.verify",
+                "op": "sconv_mlp_verify",
+                "args": [moe_out, w_buf, _s("seq_state"), _b(lines_buf), _b(positions_buf), _b(valid_buf), out, _b("sconv.verify_raw"), res_arg, addend, _i32(stride_x), _i64(stream_off), _i64(raw_base), _i32(SCONV_RAW_COL_OFFSETS["mlp"]), _i32(has_res)],
+            })
 
 
 def emit_sconv_spec_commit(

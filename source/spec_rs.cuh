@@ -360,17 +360,208 @@ extern "C" __global__ __launch_bounds__(256, 2) void kern_markov_fold_fp8_rs_sam
                          pidx, pz, pm, ps, ps1, seqs, step, softcap, vocab_padded, vocab_unpadded, num_steps);
 }
 
+// SM103 seqs==1 fast path: 256-bit v8.u32 FP8 loads, contiguous 4-tile batch (coalesced bias/base/ybuf), 0 spills.
 namespace rs {
+struct u32x8_mk {
+  uint32_t v[8];
+};
+
+__device__ __forceinline__ u32x8_mk ld_u8_policy(const void* ptr, uint64_t pol) {
+  u32x8_mk r;
+  asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8], %9;"
+               : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]),
+                 "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7])
+               : "l"(ptr), "l"(pol));
+  return r;
+}
+
+template <bool Q>
+__device__ __forceinline__ void sample_partial_s1(
+    const __nv_bfloat16* __restrict__ latent, const uint8_t* __restrict__ w, const float* __restrict__ wscale,
+    const __nv_bfloat16* __restrict__ bias, const __nv_bfloat16* __restrict__ base, __nv_bfloat16* __restrict__ ybuf,
+    const float* __restrict__ temperature, const long long* __restrict__ seed, const int* __restrict__ pos,
+    float* __restrict__ pkey, int* __restrict__ pidx, float* __restrict__ pz, float* __restrict__ pm,
+    float* __restrict__ ps, float* __restrict__ ps1, int seqs, int step, float softcap, int vocab_padded, int vocab_unpadded, int num_steps) {
+  if (seqs != 1) {
+    sample_partial<Q>(latent, w, wscale, bias, base, ybuf, temperature, seed, pos, pkey, pidx, pz, pm, ps, ps1, seqs,
+                      step, softcap, vocab_padded, vocab_unpadded, num_steps);
+    return;
+  }
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int gid = lane >> 2;
+  const int tid4 = lane & 3;
+  const int V = vocab_unpadded;
+
+  const uint64_t pol_last = make_policy_evict_last();
+  const uint64_t pol_first = make_policy_evict_first();
+
+  const int total_b4 = (V + 63) >> 6;
+  const int b_lo = (blockIdx.x * total_b4) / gridDim.x;
+  const int b_hi = ((blockIdx.x + 1) * total_b4) / gridDim.x;
+
+  __shared__ __align__(16) __nv_bfloat16 s_lat1[256];
+  __shared__ rs::SState s_st1[kMarkovWarps];
+  if (tid < 64) {
+    reinterpret_cast<uint2*>(s_lat1)[tid] = reinterpret_cast<const uint2*>(latent)[tid];
+  }
+  __syncthreads();
+
+  uint2 lb[16];
+  if (gid == 0) {
+#pragma unroll
+    for (int kc = 0; kc < 2; ++kc) {
+#pragma unroll
+      for (int ks = 0; ks < 8; ++ks) {
+        lb[kc * 8 + ks] = *reinterpret_cast<const uint2*>(&s_lat1[kc * 128 + tid4 * 32 + ks * 4]);
+      }
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < 16; ++i) lb[i] = make_uint2(0u, 0u);
+  }
+
+  const float t = temperature[0];
+  const bool stoch = t > 0.0f;
+  const float zs = stoch ? (rs::kLog2e / t) : 1.0f;
+  const float gs = stoch ? 1.0f : 0.0f;
+  const float inv_softcap = 1.0f / softcap;
+  const long long row_off = static_cast<long long>(step) * vocab_padded;
+  const __nv_bfloat16* base_row = base + row_off;
+  __nv_bfloat16* y_row = ybuf + row_off;
+  const rs::Ctr c = rs::ctr(seed[0], pos[0], rs::kDomDraft, step);
+
+  rs::SState st = rs::init();
+  const int src = lane & ~3;
+
+  auto tile_dot_regs = [&](const rs::u32x8_mk& ra0, const rs::u32x8_mk& rb0,
+                           const rs::u32x8_mk& ra1, const rs::u32x8_mk& rb1,
+                           float& out0, float& out2) {
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+#pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+      mma_m16n8k16_bf16(d0, d1, d2, d3,
+          cvt_e4m3x2_to_bf16x2_mk(static_cast<uint16_t>(ra0.v[ks])),
+          cvt_e4m3x2_to_bf16x2_mk(static_cast<uint16_t>(rb0.v[ks])),
+          cvt_e4m3x2_to_bf16x2_mk(static_cast<uint16_t>(ra0.v[ks] >> 16)),
+          cvt_e4m3x2_to_bf16x2_mk(static_cast<uint16_t>(rb0.v[ks] >> 16)),
+          lb[ks].x, lb[ks].y);
+    }
+#pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+      mma_m16n8k16_bf16(d0, d1, d2, d3,
+          cvt_e4m3x2_to_bf16x2_mk(static_cast<uint16_t>(ra1.v[ks])),
+          cvt_e4m3x2_to_bf16x2_mk(static_cast<uint16_t>(rb1.v[ks])),
+          cvt_e4m3x2_to_bf16x2_mk(static_cast<uint16_t>(ra1.v[ks] >> 16)),
+          cvt_e4m3x2_to_bf16x2_mk(static_cast<uint16_t>(rb1.v[ks] >> 16)),
+          lb[8 + ks].x, lb[8 + ks].y);
+    }
+    out0 = d0;
+    out2 = d2;
+  };
+
+  auto tile_dot = [&](int tile, float& out0, float& out2) {
+    const int va = tile * 16 + gid;
+    const int vb = va + 8;
+    const bool ha = va < V, hb = vb < V;
+    const uint8_t* wa = w + static_cast<long long>(va) * 256 + tid4 * 32;
+    const uint8_t* wb = w + static_cast<long long>(vb) * 256 + tid4 * 32;
+    rs::u32x8_mk ra0 = ha ? rs::ld_u8_policy(wa, pol_last) : rs::u32x8_mk{};
+    rs::u32x8_mk rb0 = hb ? rs::ld_u8_policy(wb, pol_last) : rs::u32x8_mk{};
+    rs::u32x8_mk ra1 = ha ? rs::ld_u8_policy(wa + 128, pol_last) : rs::u32x8_mk{};
+    rs::u32x8_mk rb1 = hb ? rs::ld_u8_policy(wb + 128, pol_last) : rs::u32x8_mk{};
+    tile_dot_regs(ra0, rb0, ra1, rb1, out0, out2);
+  };
+
+  auto eval = [&](float dot, float fb, float bl, int v, float g) {
+    const float sdot = __bfloat162float(__float2bfloat16_rn(dot));
+    const float bias_bf = __bfloat162float(__float2bfloat16_rn(sdot + fb));
+    const float x = __bfloat162float(__float2bfloat16_rn(bl + bias_bf));
+    float y = __bfloat162float(__float2bfloat16_rn(softcap * tanh_approx_f32(x * inv_softcap)));
+    if (isnan(y)) y = rs::kNegInf;
+    y_row[v] = __float2bfloat16_rn(y);
+    const float z2 = y * zs;
+    rs::lse_push(st.m, st.s, z2);
+    if constexpr (Q) rs::lse_push(st.m1, st.s1, y * rs::kLog2e);
+    const float k = fmaf(g, gs, z2);
+    if (k > st.key || (k == st.key && v < st.idx)) {
+      st.key = k;
+      st.idx = v;
+      st.z2 = z2;
+    }
+  };
+
+  for (int b4 = b_lo + warp; b4 < b_hi; b4 += kMarkovWarps) {
+    const int tile0 = b4 * 4;
+    const int tile = tile0 + tid4;
+    const int va = tile * 16 + gid;
+    const int vb = va + 8;
+    const bool ha = va < V, hb = vb < V;
+
+    const float sa = ha ? ld_f32_evict_last(wscale + va, pol_last) : 0.0f;
+    const float sbs = hb ? ld_f32_evict_last(wscale + vb, pol_last) : 0.0f;
+    const float fba = ha ? ld_bf16_evict_first(bias + va, pol_first) : 0.0f;
+    const float fbb = hb ? ld_bf16_evict_first(bias + vb, pol_first) : 0.0f;
+    const float b0a = ha ? ld_bf16_evict_first(base_row + va, pol_first) : 0.0f;
+    const float b0b = hb ? ld_bf16_evict_first(base_row + vb, pol_first) : 0.0f;
+
+    float my_d0 = 0.0f, my_d2 = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      float dj0, dj2;
+      tile_dot(tile0 + j, dj0, dj2);
+      const float v0 = __shfl_sync(0xffffffffu, dj0, src);
+      const float v2 = __shfl_sync(0xffffffffu, dj2, src);
+      if (j == tid4) {
+        my_d0 = v0;
+        my_d2 = v2;
+      }
+    }
+
+    if (ha) {
+      const uint4 r = rs::draw(c, static_cast<uint32_t>(va));
+      eval(my_d0 * sa, fba, b0a, va, rs::gumbel2(r.x));
+      if (hb) eval(my_d2 * sbs, fbb, b0b, vb, rs::gumbel2(r.y));
+    }
+  }
+
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) st = rs::merge(st, rs::shfl_down(st, off));
+  if (lane == 0) s_st1[warp] = st;
+  __syncthreads();
+  if (warp == 0) {
+    rs::SState p = (lane < kMarkovWarps) ? s_st1[lane] : rs::init();
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) p = rs::merge(p, rs::shfl_down(p, off));
+    if (lane == 0) {
+      pkey[blockIdx.x] = p.key;
+      pidx[blockIdx.x] = p.idx;
+      pz[blockIdx.x] = p.z2;
+      pm[blockIdx.x] = p.m;
+      ps[blockIdx.x] = p.s;
+      if constexpr (Q) {
+        ps1[blockIdx.x] = p.m1 == rs::kNegInf ? 0.0f : p.s1 * rs::ex2(p.m1 - p.m * (t > 0.0f ? t : rs::kLog2e));
+      }
+    }
+  }
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+}
+
 __device__ __forceinline__ void sample_final(
     const float* __restrict__ pkey, const int* __restrict__ pidx, const float* __restrict__ pz,
     const float* __restrict__ pm, const float* __restrict__ ps, const float* __restrict__ temperature,
     long long* __restrict__ out, int out_stride, float* __restrict__ logq, float* __restrict__ lse2,
     float* __restrict__ lqmax, const float* __restrict__ ps1, int step, int num_steps, int nb) {
-  asm volatile("griddepcontrol.wait;\n" ::);
-  const long long o = static_cast<long long>(blockIdx.x) * nb + threadIdx.x;
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
   const float t = temperature[blockIdx.x];
   const float c = t > 0.0f ? t : kLog2e;
-  SState v = (threadIdx.x < nb) ? SState{pkey[o], pidx[o], pz[o], pm[o], ps[o], pm[o] * c, ps1 ? ps1[o] : 0.0f} : init();
+  SState v = init();
+  for (int i = threadIdx.x; i < nb; i += 256) {
+    const long long o = static_cast<long long>(blockIdx.x) * nb + i;
+    v = merge(v, SState{pkey[o], pidx[o], pz[o], pm[o], ps[o], pm[o] * c, ps1 ? ps1[o] : 0.0f});
+  }
   v = block_reduce<256>(v);
   if (threadIdx.x == 0) {
     const float l2 = v.m + __log2f(v.s);
@@ -380,8 +571,30 @@ __device__ __forceinline__ void sample_final(
     lse2[r] = l2;
     if (lqmax) lqmax[r] = -__log2f(v.s1) * kLn2;
   }
+  __syncthreads();
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 }
 }  // namespace rs
+
+extern "C" __global__ __launch_bounds__(256, 2) void kern_markov_fold_fp8_rs_sample_partial_s1(
+    const __nv_bfloat16* __restrict__ latent, const uint8_t* __restrict__ w, const float* __restrict__ wscale,
+    const __nv_bfloat16* __restrict__ bias, const __nv_bfloat16* __restrict__ base, __nv_bfloat16* __restrict__ ybuf,
+    const float* __restrict__ temperature, const long long* __restrict__ seed, const int* __restrict__ pos,
+    float* __restrict__ pkey, int* __restrict__ pidx, float* __restrict__ pz, float* __restrict__ pm,
+    float* __restrict__ ps, int seqs, int step, float softcap, int vocab_padded, int vocab_unpadded, int num_steps) {
+  rs::sample_partial_s1<false>(latent, w, wscale, bias, base, ybuf, temperature, seed, pos, pkey, pidx, pz, pm, ps,
+                               nullptr, seqs, step, softcap, vocab_padded, vocab_unpadded, num_steps);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void kern_markov_fold_fp8_rs_sample_qmax_partial_s1(
+    const __nv_bfloat16* __restrict__ latent, const uint8_t* __restrict__ w, const float* __restrict__ wscale,
+    const __nv_bfloat16* __restrict__ bias, const __nv_bfloat16* __restrict__ base, __nv_bfloat16* __restrict__ ybuf,
+    const float* __restrict__ temperature, const long long* __restrict__ seed, const int* __restrict__ pos,
+    float* __restrict__ pkey, int* __restrict__ pidx, float* __restrict__ pz, float* __restrict__ pm,
+    float* __restrict__ ps, float* __restrict__ ps1, int seqs, int step, float softcap, int vocab_padded, int vocab_unpadded, int num_steps) {
+  rs::sample_partial_s1<true>(latent, w, wscale, bias, base, ybuf, temperature, seed, pos, pkey, pidx, pz, pm, ps,
+                              ps1, seqs, step, softcap, vocab_padded, vocab_unpadded, num_steps);
+}
 
 // grid [seqs], block 256. Draft id, log q(x) (natural log) and lse2 (log2-sum-exp2 of y / T * log2e).
 extern "C" __global__ void kern_markov_rs_sample_final_pdl(
@@ -406,7 +619,7 @@ extern "C" __global__ void kern_markov_rs_sample_final_qmax_pdl(
 extern "C" __global__ void kern_dspark_decide_pdl(
     const float* __restrict__ lqmax, const int* __restrict__ lengths, int* __restrict__ narrow_lengths,
     int* __restrict__ wide, int seqs, int num_steps, int first, float log_threshold, int shrink) {
-  asm volatile("griddepcontrol.wait;\n" ::);
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
   int all = 1;
   for (int s = threadIdx.x; s < seqs; s += 32) {
     float l = 0.0f;
@@ -416,7 +629,8 @@ extern "C" __global__ void kern_dspark_decide_pdl(
   }
   all = __all_sync(0xffffffffu, all);
   if (threadIdx.x == 0) *wide = all;
-  asm volatile("griddepcontrol.launch_dependents;\n" ::);
+  __syncwarp();
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 }
 
 // grid [rows], block 256. rownorm[row] = {pivot, 1 / z} for min-p on the renormalised probs row

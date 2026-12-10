@@ -859,3 +859,329 @@ extern "C" __global__ void __launch_bounds__(kThreads) kern_sconv_spec_commit_al
     }
   }
 }
+
+// ---------------------------------------------------------------------------
+// 7. Fused MoE Combine (BF16) + Static MLP SConv Verify (C = 2304, R = kSpecRows)
+// Grid: [seqs, 36, 1], Block: [kSpecRows * 8, 1, 1] (tx = tid & 7, r = tid >> 3)
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(kSpecRows * 8) kern_moe_combine_sconv_mlp_verify(
+    const bf16* __restrict__ down_bf16,
+    const int* __restrict__ src2dst,
+    const bf16* __restrict__ w,
+    const void* __restrict__ seq_state,
+    const int* __restrict__ lines,
+    const int64_t* __restrict__ pos,
+    const int* __restrict__ valid,
+    bf16* __restrict__ out,
+    bf16* __restrict__ verify_raw,
+    const bf16* __restrict__ res,
+    const bf16* __restrict__ addend,
+    int64_t visit_stream_off,
+    int64_t visit_raw_base,
+    int stream_raw_col_off,
+    int has_res) {
+  constexpr int C = 2304;
+  const int seq = blockIdx.x;
+  const int tx = threadIdx.x & 7;
+  const int r = threadIdx.x >> 3;
+  const int col = (blockIdx.y * 8 + tx) * kVec;
+  const int row = SPEC_FIRST_ROW(seq) + r;
+
+  __shared__ int s_dst[kSpecRows][8];
+  __shared__ uint4 s_w[8][4];
+  __shared__ uint4 s_x[3 + kSpecRows][8];
+
+  const int line = lines[seq];
+  const int vflag = valid[row];
+  const int64_t p = pos[row];
+
+  s_dst[r][tx] = src2dst[(int64_t)row * 8 + tx];
+  if (r < 4) {
+    s_w[tx][r] = reinterpret_cast<const uint4*>(w + (int64_t)col * 4)[r];
+  }
+  const bf16* hist = (line > 0)
+      ? reinterpret_cast<const bf16*>(static_cast<const char*>(seq_state) + (int64_t)line * kSeqStateBytes + visit_stream_off)
+      : nullptr;
+  if (r < 3) {
+    if (hist != nullptr) {
+      s_x[r][tx] = *reinterpret_cast<const uint4*>(hist + (int64_t)r * C + col);
+    } else {
+      s_x[r][tx] = make_uint4(0u, 0u, 0u, 0u);
+    }
+  }
+
+  Vec8 a_pre, r_pre;
+  if (line > 0 && vflag != 0) {
+    a_pre.load(addend + (int64_t)row * C + col);
+    if (has_res) r_pre.load(res + (int64_t)row * C + col);
+  }
+  __syncthreads();
+
+  float wt[4][kVec];
+  if (line > 0 && vflag != 0) {
+#pragma unroll
+    for (int chunk = 0; chunk < 4; ++chunk) {
+      uint4 rw = s_w[tx][chunk];
+      const bf16* h = reinterpret_cast<const bf16*>(&rw);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        int idx = chunk * 8 + j;
+        wt[idx & 3][idx >> 2] = __bfloat162float(h[j]);
+      }
+    }
+  }
+
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+
+  Vec8 cur;
+  if (line > 0) {
+    float acc[kVec] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      int d = s_dst[r][k];
+      if (d >= 0) {
+        uint4 raw = *reinterpret_cast<const uint4*>(down_bf16 + (int64_t)d * C + col);
+        const bf16* h = reinterpret_cast<const bf16*>(&raw);
+#pragma unroll
+        for (int i = 0; i < kVec; ++i) acc[i] += __bfloat162float(h[i]);
+      }
+    }
+    cur.set(acc);
+    s_x[3 + r][tx] = cur.raw;
+  }
+  __syncthreads();
+
+  if (line <= 0 || vflag == 0) {
+    Vec8 z;
+    z.zero();
+    z.store(out + (int64_t)row * C + col);
+    return;
+  }
+
+  cur.store(verify_raw + visit_raw_base + (int64_t)row * kVerifyRawRowElems + stream_raw_col_off + col);
+  Vec8 taps[4];
+  taps[0] = cur;
+#pragma unroll
+  for (int lag = 1; lag < 4; ++lag) {
+    if (p - lag < 0) {
+      taps[lag].zero();
+    } else {
+      taps[lag].raw = s_x[3 + r - lag][tx];
+    }
+  }
+
+  float y[kVec];
+  eval_static_conv(cur, taps, wt, y);
+  float out_f[kVec];
+#pragma unroll
+  for (int i = 0; i < kVec; ++i) {
+    float y_bf = round_bf16(y[i]);
+    float acc_e = a_pre[i];
+    if (has_res) acc_e = __fadd_rn(r_pre[i], acc_e);
+    out_f[i] = __fadd_rn(acc_e, y_bf);
+  }
+  Vec8 out_vec;
+  out_vec.set(out_f);
+  out_vec.store(out + (int64_t)row * C + col);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Paired K+V Static Verify (C = 1024, 1 launch instead of 2)
+// Grid: [tokens, 2, 1], Block: [128, 1, 1]
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(kThreads) kern_sconv_static_1024_pair_verify(
+    const bf16* __restrict__ x_k,
+    const bf16* __restrict__ w_k,
+    bf16* __restrict__ out_k,
+    const bf16* __restrict__ x_v,
+    const bf16* __restrict__ w_v,
+    bf16* __restrict__ out_v,
+    const void* __restrict__ seq_state,
+    const int* __restrict__ lines,
+    const int64_t* __restrict__ pos,
+    const int* __restrict__ valid,
+    bf16* __restrict__ verify_raw,
+    int stride_k,
+    int stride_v,
+    int64_t stream_off_k,
+    int64_t stream_off_v,
+    int64_t visit_raw_base,
+    int raw_col_off_k,
+    int raw_col_off_v) {
+  constexpr int C = 1024;
+  const int row = blockIdx.x;
+  const bool is_v = (blockIdx.y != 0);
+  const int col = threadIdx.x * kVec;
+  if (col >= C) return;
+
+  const bf16* x = is_v ? x_v : x_k;
+  const bf16* w = is_v ? w_v : w_k;
+  bf16* out = is_v ? out_v : out_k;
+  const int stride_x = is_v ? stride_v : stride_k;
+  const int64_t visit_stream_off = is_v ? stream_off_v : stream_off_k;
+  const int stream_raw_col_off = is_v ? raw_col_off_v : raw_col_off_k;
+
+  const int seq = SPEC_SEQ_OF(row);
+  const int r = SPEC_ROW_IN_SEQ(row);
+  const int bos = SPEC_FIRST_ROW(seq);
+  const int line = lines[seq];
+  const int vflag = valid[row];
+
+  float wt[4][kVec];
+  if (line > 0 && vflag != 0) load_static_w8(w, col, wt);
+  const int64_t p = pos[row];
+  const bf16* hist = (line > 0)
+      ? reinterpret_cast<const bf16*>(static_cast<const char*>(seq_state) + (int64_t)line * kSeqStateBytes + visit_stream_off)
+      : nullptr;
+
+  Vec8 hist_taps[4];
+#pragma unroll
+  for (int lag = 1; lag < 4; ++lag) {
+    if (hist != nullptr && vflag != 0 && (p - lag >= 0) && (r - lag < 0)) {
+      hist_taps[lag].load(hist + (int64_t)(3 + r - lag) * C + col);
+    } else {
+      hist_taps[lag].zero();
+    }
+  }
+
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+
+  if (line <= 0 || vflag == 0) {
+    Vec8 z;
+    z.zero();
+    z.store(out + (int64_t)row * C + col);
+    return;
+  }
+
+  Vec8 taps[4];
+  taps[0].load(x + (int64_t)row * stride_x + col);
+  taps[0].store(verify_raw + visit_raw_base + (int64_t)row * kVerifyRawRowElems + stream_raw_col_off + col);
+#pragma unroll
+  for (int lag = 1; lag < 4; ++lag) {
+    if (p - lag < 0) {
+      taps[lag].zero();
+    } else if (r - lag >= 0) {
+      taps[lag].load(x + (int64_t)(bos + r - lag) * stride_x + col);
+    } else {
+      taps[lag] = hist_taps[lag];
+    }
+  }
+
+  float y[kVec];
+  eval_static_conv(taps[0], taps, wt, y);
+  Vec8 out_vec;
+  out_vec.set(y);
+  out_vec.store(out + (int64_t)row * C + col);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Paired K+V Dynamic Verify (C = 1024, 1 launch instead of 2)
+// Grid: [tokens, 2, 1], Block: [128, 1, 1]
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(kThreads) kern_sconv_dynamic_pair_verify(
+    const bf16* __restrict__ x_k,
+    const bf16* __restrict__ static_w_k,
+    const bf16* __restrict__ dyn_k,
+    bf16* __restrict__ out_k,
+    const bf16* __restrict__ x_v,
+    const bf16* __restrict__ static_w_v,
+    const bf16* __restrict__ dyn_v,
+    bf16* __restrict__ out_v,
+    const void* __restrict__ seq_state,
+    const int* __restrict__ lines,
+    const int64_t* __restrict__ pos,
+    const int* __restrict__ valid,
+    bf16* __restrict__ verify_raw,
+    int stride_k,
+    int stride_v,
+    int64_t stream_off_k,
+    int64_t stream_off_v,
+    int64_t visit_raw_base,
+    int raw_col_off_k,
+    int raw_col_off_v) {
+  constexpr int C = 1024;
+  const int row = blockIdx.x;
+  const bool is_v = (blockIdx.y != 0);
+  const int col = threadIdx.x * kVec;
+  if (col >= C) return;
+
+  const bf16* x = is_v ? x_v : x_k;
+  const bf16* static_w = is_v ? static_w_v : static_w_k;
+  const bf16* dyn = is_v ? dyn_v : dyn_k;
+  bf16* out = is_v ? out_v : out_k;
+  const int stride_x = is_v ? stride_v : stride_k;
+  const int64_t visit_stream_off = is_v ? stream_off_v : stream_off_k;
+  const int stream_raw_col_off = is_v ? raw_col_off_v : raw_col_off_k;
+
+  const int seq = SPEC_SEQ_OF(row);
+  const int r = SPEC_ROW_IN_SEQ(row);
+  const int bos = SPEC_FIRST_ROW(seq);
+  const int line = lines[seq];
+  const int vflag = valid[row];
+  const int64_t p = pos[row];
+  const bf16* hist = (line > 0)
+      ? reinterpret_cast<const bf16*>(static_cast<const char*>(seq_state) + (int64_t)line * kSeqStateBytes + visit_stream_off)
+      : nullptr;
+
+  Vec8 sw[4];
+  if (line > 0 && vflag != 0) {
+#pragma unroll
+    for (int lag = 0; lag < 4; ++lag) {
+      sw[lag].load(static_w + (int64_t)lag * 1024 + col);
+    }
+  }
+
+  Vec8 hist_taps[4];
+#pragma unroll
+  for (int lag = 1; lag < 4; ++lag) {
+    if (hist != nullptr && vflag != 0 && (p - lag >= 0) && (r - lag < 0)) {
+      hist_taps[lag].load(hist + (int64_t)(3 + r - lag) * C + col);
+    } else {
+      hist_taps[lag].zero();
+    }
+  }
+
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+
+  if (line <= 0 || vflag == 0) {
+    Vec8 z;
+    z.zero();
+    z.store(out + (int64_t)row * C + col);
+    return;
+  }
+
+  const int head = col >> 7;
+  const bf16* dyn_row = dyn + (int64_t)row * 32 + head * 4;
+  float wt[4][kVec];
+#pragma unroll
+  for (int lag = 0; lag < 4; ++lag) {
+    float d = __bfloat162float(dyn_row[lag]);
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+      wt[lag][i] = __fadd_rn(sw[lag][i], d);
+    }
+  }
+
+  Vec8 taps[4];
+  taps[0].load(x + (int64_t)row * stride_x + col);
+  taps[0].store(verify_raw + visit_raw_base + (int64_t)row * kVerifyRawRowElems + stream_raw_col_off + col);
+#pragma unroll
+  for (int lag = 1; lag < 4; ++lag) {
+    if (p - lag < 0) {
+      taps[lag].zero();
+    } else if (r - lag >= 0) {
+      taps[lag].load(x + (int64_t)(bos + r - lag) * stride_x + col);
+    } else {
+      taps[lag] = hist_taps[lag];
+    }
+  }
+
+  float y[kVec];
+  eval_dynamic_conv(taps[0], taps, wt, y);
+  Vec8 out_vec;
+  out_vec.set(y);
+  out_vec.store(out + (int64_t)row * C + col);
+}

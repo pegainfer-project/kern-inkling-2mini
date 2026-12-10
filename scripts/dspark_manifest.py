@@ -1157,7 +1157,7 @@ RS_RESID_CTAS = 32
 LM_HEAD_XREG_CTAS = 880
 
 
-def _rs_ops(ops: dict) -> None:
+def _rs_ops(ops: dict, markov_ctas: int = 220, sm103_s1: bool = False) -> None:
     """Rejection-sampling verify: drafter sampling fold, min-p row norms, accept chain, residual redraw."""
     mod = "spec_markov_rows"
     fold_params = [
@@ -1186,18 +1186,44 @@ def _rs_ops(ops: dict) -> None:
         "i32",
     ]
     p = lambda *idx: [{"param": j} for j in idx]
+    partial_launches = (
+        [
+            {
+                "module": mod,
+                "entry": "kern_markov_fold_fp8_rs_sample_partial_s1",
+                "params": fold_params[:14] + fold_params[17:],
+                "grid": [markov_ctas, 1, 1],
+                "block": [256, 1, 1],
+                "args": p(*range(14), *range(17, 23)),
+                "when": {"var": "seqs", "max": 1},
+            },
+            {
+                "module": mod,
+                "entry": "kern_markov_fold_fp8_rs_sample_partial",
+                "params": fold_params[:14] + fold_params[17:],
+                "grid": [markov_ctas, 1, 1],
+                "block": [256, 1, 1],
+                "args": p(*range(14), *range(17, 23)),
+                "when": {"var": "seqs", "min": 2},
+            },
+        ]
+        if sm103_s1
+        else [
+            {
+                "module": mod,
+                "entry": "kern_markov_fold_fp8_rs_sample_partial",
+                "params": fold_params[:14] + fold_params[17:],
+                "grid": [markov_ctas, 1, 1],
+                "block": [256, 1, 1],
+                "args": p(*range(14), *range(17, 23)),
+            }
+        ]
+    )
     ops["dspark_markov_fold_fp8_rs_sample"] = {
         "params": fold_params,
         "impl": {
             "launches": [
-                {
-                    "module": mod,
-                    "entry": "kern_markov_fold_fp8_rs_sample_partial",
-                    "params": fold_params[:14] + fold_params[17:],
-                    "grid": [220, 1, 1],
-                    "block": [256, 1, 1],
-                    "args": p(*range(14), *range(17, 23)),
-                },
+                *partial_launches,
                 {
                     "module": mod,
                     "entry": "kern_markov_rs_sample_final_pdl",
@@ -1219,7 +1245,7 @@ def _rs_ops(ops: dict) -> None:
                     "grid": ["seqs", 1, 1],
                     "block": [256, 1, 1],
                     "pdl": True,
-                    "args": p(9, 10, 11, 12, 13, 6, 14) + p(22) + p(15, 16, 18, 22) + [_i32(220)],
+                    "args": p(9, 10, 11, 12, 13, 6, 14) + p(22) + p(15, 16, 18, 22) + [_i32(markov_ctas)],
                 },
             ]
         },
@@ -1486,19 +1512,22 @@ def register_ops(
     buf("d.markov_ctx_in", "bf16", ["seqs", num_spec, 2 * DSPARK_HIDDEN])
     buf("d.markov_ctx", "f32", ["seqs", num_spec, 3 * DSPARK_MARKOV_RANK])
     buf("d.markov_state", "bf16", ["seqs", DSPARK_MARKOV_RANK])
+    buf("d.markov_state_alt", "bf16", ["seqs", DSPARK_MARKOV_RANK])
     buf("d.markov_in", "bf16", ["seqs", 2 * DSPARK_MARKOV_RANK])
     buf("d.markov_state_part", "f32", ["seqs", 3 * DSPARK_MARKOV_RANK])
     buf("d.markov_latent", "bf16", ["seqs", DSPARK_MARKOV_RANK])
-    buf("d.argmax_pmax", "f32", ["seqs", 220])
-    buf("d.argmax_pidx", "i32", ["seqs", 220])
+    sms = sampling_target["sms"]
+    markov_ctas = 304 if sms >= 152 else 220
+    buf("d.argmax_pmax", "f32", ["seqs", markov_ctas])
+    buf("d.argmax_pidx", "i32", ["seqs", markov_ctas])
     buf("d.draft", "i64", ["seqs", num_spec])
     if layout.rs_verify:
         buf("d.rs.y", "bf16", ["seqs", num_spec, VOCAB_PADDED])
         buf("d.rs.logq", "f32", ["seqs", num_spec])
         buf("d.rs.lse2", "f32", ["seqs", num_spec])
-        buf("d.rs.pz", "f32", ["seqs", 220])
-        buf("d.rs.pm", "f32", ["seqs", 220])
-        buf("d.rs.ps", "f32", ["seqs", 220])
+        buf("d.rs.pz", "f32", ["seqs", markov_ctas])
+        buf("d.rs.pm", "f32", ["seqs", markov_ctas])
+        buf("d.rs.ps", "f32", ["seqs", markov_ctas])
         buf("d.rs.probs", "f32", ["tokens", VOCAB_PADDED])
         buf("d.rs.rownorm", "f32", ["tokens", 2])
         buf("d.rs.rej", "i32", ["seqs"])
@@ -1522,7 +1551,7 @@ def register_ops(
     # SM120 W8A16 FP8 draft lm_head GEMM (M = num_spec*seqs, N = 201024, K = 2304): the smallest M tile that holds M.
     # M <= 16 runs the A-in-registers build (2 CTAs per SM).
     _p7 = [{"param": j} for j in range(7)]
-    lm_m16, lm_m32 = (m_cap // num_spec for m_cap in (16, 32))
+    lm_m8, lm_m16, lm_m32 = (m_cap // num_spec for m_cap in (8, 16, 32))
     _fp8_lm_head_params = [
         "in buffer<bf16>",
         "in buffer<fp8e4m3>",
@@ -1536,115 +1565,274 @@ def register_ops(
         "params": _fp8_lm_head_params,
         "impl": {
             "launches": [
-                {
-                    "module": "spec_state_commit",
-                    "entry": "kern_dspark_lm_head_fp8_m16x_sm120",
-                    "params": _fp8_lm_head_params,
-                    "grid": [LM_HEAD_XREG_CTAS, 1, 1],
-                    "block": [256, 1, 1],
-                    "pdl": True,
-                    "args": _p7,
-                    "when": _seqs_band(1, lm_m16),
-                },
-                {
-                    "module": "spec_state_commit",
-                    "entry": "kern_dspark_lm_head_fp8_m32_sm120",
-                    "params": _fp8_lm_head_params,
-                    "grid": [660, 1, 1],
-                    "block": [256, 1, 1],
-                    "pdl": True,
-                    "args": _p7,
-                    "when": _seqs_band(lm_m16 + 1, lm_m32),
-                },
-                {
-                    "module": "spec_state_commit",
-                    "entry": "kern_dspark_lm_head_fp8_m64_sm120",
-                    "params": _fp8_lm_head_params,
-                    "grid": [660, 1, 1],
-                    "block": [256, 1, 1],
-                    "pdl": True,
-                    "args": _p7,
-                    "when": _seqs_band(lm_m32 + 1, None),
-                },
+                l
+                for l in (
+                    [
+                        {
+                            "module": "spec_state_commit",
+                            "entry": "kern_dspark_lm_head_fp8_m8_1w_sm103",
+                            "params": _fp8_lm_head_params,
+                            "grid": [456, 1, 1],
+                            "block": [256, 1, 1],
+                            "pdl": True,
+                            "args": _p7,
+                            "when": _seqs_band(1, lm_m8),
+                        },
+                        {
+                            "module": "spec_state_commit",
+                            "entry": "kern_dspark_lm_head_fp8_m16_1w_sm103",
+                            "params": _fp8_lm_head_params,
+                            "grid": [608, 1, 1],
+                            "block": [256, 1, 1],
+                            "pdl": True,
+                            "args": _p7,
+                            "when": _seqs_band(lm_m8 + 1, lm_m16),
+                        },
+                        {
+                            "module": "spec_state_commit",
+                            "entry": "kern_dspark_lm_head_fp8_m32_sm120",
+                            "params": _fp8_lm_head_params,
+                            "grid": [608, 1, 1],
+                            "block": [256, 1, 1],
+                            "pdl": True,
+                            "args": _p7,
+                            "when": _seqs_band(lm_m16 + 1, lm_m32),
+                        },
+                        {
+                            "module": "spec_state_commit",
+                            "entry": "kern_dspark_lm_head_fp8_m64_4w_sm103",
+                            "params": _fp8_lm_head_params,
+                            "grid": [608, 1, 1],
+                            "block": [256, 1, 1],
+                            "pdl": True,
+                            "args": _p7,
+                            "when": _seqs_band(lm_m32 + 1, None),
+                        },
+                    ]
+                    if sms >= 152
+                    else [
+                        {
+                            "module": "spec_state_commit",
+                            "entry": "kern_dspark_lm_head_fp8_m16x_sm120",
+                            "params": _fp8_lm_head_params,
+                            "grid": [LM_HEAD_XREG_CTAS, 1, 1],
+                            "block": [256, 1, 1],
+                            "pdl": True,
+                            "args": _p7,
+                            "when": _seqs_band(1, lm_m16),
+                        },
+                        {
+                            "module": "spec_state_commit",
+                            "entry": "kern_dspark_lm_head_fp8_m32_sm120",
+                            "params": _fp8_lm_head_params,
+                            "grid": [660, 1, 1],
+                            "block": [256, 1, 1],
+                            "pdl": True,
+                            "args": _p7,
+                            "when": _seqs_band(lm_m16 + 1, lm_m32),
+                        },
+                        {
+                            "module": "spec_state_commit",
+                            "entry": "kern_dspark_lm_head_fp8_m64_sm120",
+                            "params": _fp8_lm_head_params,
+                            "grid": [660, 1, 1],
+                            "block": [256, 1, 1],
+                            "pdl": True,
+                            "args": _p7,
+                            "when": _seqs_band(lm_m32 + 1, None),
+                        },
+                    ]
+                )
+                if l["when"] is not None
             ]
         },
     }
-    ops["dspark_lm_head_fp8"]["impl"]["launches"] = [
-        l for l in ops["dspark_lm_head_fp8"]["impl"]["launches"] if l["when"] is not None
+    # SM120/SM103 W8A16 FP8 3-layer DSpark linear projections
+    _proj_tail = [
+        {
+            "module": "spec_state_commit",
+            "entry": "kern_dspark_lm_head_fp8_m32_sm120",
+            "params": _fp8_lm_head_params,
+            "grid": [608 if sms >= 152 else 660, 1, 1],
+            "block": [256, 1, 1],
+            "pdl": True,
+            "args": _p7,
+            "when": {"var": "tokens", "min": 17, "max": 32},
+        },
+        {
+            "module": "spec_state_commit",
+            "entry": "kern_dspark_lm_head_fp8_m64_sm120",
+            "params": _fp8_lm_head_params,
+            "grid": [608 if sms >= 152 else 660, 1, 1],
+            "block": [256, 1, 1],
+            "pdl": True,
+            "args": _p7,
+            "when": {"var": "tokens", "min": 33},
+        },
     ]
-    # SM120 W8A16 FP8 3-layer DSpark linear projections (tokens = 8*seqs <= 64)
     ops["dspark_proj_fp8"] = {
         "params": _fp8_lm_head_params,
         "impl": {
             "launches": [
-                {
-                    "module": "spec_state_commit",
-                    "entry": "kern_dspark_lm_head_fp8_m8_sm120",
-                    "params": _fp8_lm_head_params,
-                    "grid": [660, 1, 1],
-                    "block": [256, 1, 1],
-                    "pdl": True,
-                    "args": _p7,
-                    "when": {"var": "tokens", "max": 8},
-                },
-                {
-                    "module": "spec_state_commit",
-                    "entry": "kern_dspark_lm_head_fp8_m16_sm120",
-                    "params": _fp8_lm_head_params,
-                    "grid": [660, 1, 1],
-                    "block": [256, 1, 1],
-                    "pdl": True,
-                    "args": _p7,
-                    "when": {"var": "tokens", "min": 9, "max": 16},
-                },
-                {
-                    "module": "spec_state_commit",
-                    "entry": "kern_dspark_lm_head_fp8_m32_sm120",
-                    "params": _fp8_lm_head_params,
-                    "grid": [660, 1, 1],
-                    "block": [256, 1, 1],
-                    "pdl": True,
-                    "args": _p7,
-                    "when": {"var": "tokens", "min": 17, "max": 32},
-                },
-                {
-                    "module": "spec_state_commit",
-                    "entry": "kern_dspark_lm_head_fp8_m64_sm120",
-                    "params": _fp8_lm_head_params,
-                    "grid": [660, 1, 1],
-                    "block": [256, 1, 1],
-                    "pdl": True,
-                    "args": _p7,
-                    "when": {"var": "tokens", "min": 33},
-                },
+                *(
+                    [
+                        {
+                            "module": "spec_state_commit",
+                            "entry": "kern_dspark_proj_fp8_m8_w12_sm103",
+                            "params": _fp8_lm_head_params,
+                            "grid": [288, 1, 1],
+                            "block": [384, 1, 1],
+                            "pdl": True,
+                            "args": _p7,
+                            "when": {"var": "tokens", "max": 8},
+                        },
+                        {
+                            "module": "spec_state_commit",
+                            "entry": "kern_dspark_proj_fp8_m16_w12_sm103",
+                            "params": _fp8_lm_head_params,
+                            "grid": [288, 1, 1],
+                            "block": [384, 1, 1],
+                            "pdl": True,
+                            "args": _p7,
+                            "when": {"var": "tokens", "min": 9, "max": 16},
+                        },
+                    ]
+                    if sms >= 152
+                    else [
+                        {
+                            "module": "spec_state_commit",
+                            "entry": "kern_dspark_lm_head_fp8_m8_sm120",
+                            "params": _fp8_lm_head_params,
+                            "grid": [660, 1, 1],
+                            "block": [256, 1, 1],
+                            "pdl": True,
+                            "args": _p7,
+                            "when": {"var": "tokens", "max": 8},
+                        },
+                        {
+                            "module": "spec_state_commit",
+                            "entry": "kern_dspark_lm_head_fp8_m16_sm120",
+                            "params": _fp8_lm_head_params,
+                            "grid": [660, 1, 1],
+                            "block": [256, 1, 1],
+                            "pdl": True,
+                            "args": _p7,
+                            "when": {"var": "tokens", "min": 9, "max": 16},
+                        },
+                    ]
+                ),
+                *_proj_tail,
             ]
         },
     }
-    # SM120 W8A16 FP8 fused GateUp + SiLU*Mul (tokens = 8*seqs <= 64)
+    ops["dspark_qkv_fp8"] = {
+        "params": _fp8_lm_head_params,
+        "impl": {
+            "launches": [
+                *(
+                    [
+                        {
+                            "module": "spec_state_commit",
+                            "entry": "kern_dspark_proj_fp8_m8_w9_sm103",
+                            "params": _fp8_lm_head_params,
+                            "grid": [456, 1, 1],
+                            "block": [288, 1, 1],
+                            "pdl": True,
+                            "args": _p7,
+                            "when": {"var": "tokens", "max": 8},
+                        },
+                        {
+                            "module": "spec_state_commit",
+                            "entry": "kern_dspark_lm_head_fp8_m16_sm120",
+                            "params": _fp8_lm_head_params,
+                            "grid": [608, 1, 1],
+                            "block": [256, 1, 1],
+                            "pdl": True,
+                            "args": _p7,
+                            "when": {"var": "tokens", "min": 9, "max": 16},
+                        },
+                    ]
+                    if sms >= 152
+                    else [
+                        {
+                            "module": "spec_state_commit",
+                            "entry": "kern_dspark_lm_head_fp8_m8_sm120",
+                            "params": _fp8_lm_head_params,
+                            "grid": [660, 1, 1],
+                            "block": [256, 1, 1],
+                            "pdl": True,
+                            "args": _p7,
+                            "when": {"var": "tokens", "max": 8},
+                        },
+                        {
+                            "module": "spec_state_commit",
+                            "entry": "kern_dspark_lm_head_fp8_m16_sm120",
+                            "params": _fp8_lm_head_params,
+                            "grid": [660, 1, 1],
+                            "block": [256, 1, 1],
+                            "pdl": True,
+                            "args": _p7,
+                            "when": {"var": "tokens", "min": 9, "max": 16},
+                        },
+                    ]
+                ),
+                *_proj_tail,
+            ]
+        },
+    }
+    # SM120/SM103 W8A16 FP8 fused GateUp + SiLU*Mul
+    _gu_grid_sm103 = [ceil_div(ceil_div(DSPARK_INTER, 8), 2), 1, 1]
     ops["dspark_gate_up_silu_fp8"] = {
         "params": _fp8_lm_head_params,
         "impl": {
             "launches": [
-                {
-                    "module": "spec_state_commit",
-                    "entry": "kern_dspark_gate_up_silu_fp8_m8_sm120",
-                    "params": _fp8_lm_head_params,
-                    "grid": [ceil_div(DSPARK_INTER, 8), 1, 1],
-                    "block": [256, 1, 1],
-                    "pdl": True,
-                    "args": _p7,
-                    "when": {"var": "tokens", "max": 8},
-                },
-                {
-                    "module": "spec_state_commit",
-                    "entry": "kern_dspark_gate_up_silu_fp8_m16_sm120",
-                    "params": _fp8_lm_head_params,
-                    "grid": [ceil_div(DSPARK_INTER, 8), 1, 1],
-                    "block": [256, 1, 1],
-                    "pdl": True,
-                    "args": _p7,
-                    "when": {"var": "tokens", "min": 9, "max": 16},
-                },
+                *(
+                    [
+                        {
+                            "module": "spec_state_commit",
+                            "entry": "kern_dspark_gate_up_silu_fp8_m8_sm103",
+                            "params": _fp8_lm_head_params,
+                            "grid": _gu_grid_sm103,
+                            "block": [128, 1, 1],
+                            "pdl": True,
+                            "args": _p7,
+                            "when": {"var": "tokens", "max": 8},
+                        },
+                        {
+                            "module": "spec_state_commit",
+                            "entry": "kern_dspark_gate_up_silu_fp8_m16_sm103",
+                            "params": _fp8_lm_head_params,
+                            "grid": _gu_grid_sm103,
+                            "block": [128, 1, 1],
+                            "pdl": True,
+                            "args": _p7,
+                            "when": {"var": "tokens", "min": 9, "max": 16},
+                        },
+                    ]
+                    if sms >= 152
+                    else [
+                        {
+                            "module": "spec_state_commit",
+                            "entry": "kern_dspark_gate_up_silu_fp8_m8_sm120",
+                            "params": _fp8_lm_head_params,
+                            "grid": [ceil_div(DSPARK_INTER, 8), 1, 1],
+                            "block": [256, 1, 1],
+                            "pdl": True,
+                            "args": _p7,
+                            "when": {"var": "tokens", "max": 8},
+                        },
+                        {
+                            "module": "spec_state_commit",
+                            "entry": "kern_dspark_gate_up_silu_fp8_m16_sm120",
+                            "params": _fp8_lm_head_params,
+                            "grid": [ceil_div(DSPARK_INTER, 8), 1, 1],
+                            "block": [256, 1, 1],
+                            "pdl": True,
+                            "args": _p7,
+                            "when": {"var": "tokens", "min": 9, "max": 16},
+                        },
+                    ]
+                ),
                 {
                     "module": "spec_state_commit",
                     "entry": "kern_dspark_gate_up_silu_fp8_m32_sm120",
@@ -2085,7 +2273,7 @@ def register_ops(
                         "i32",
                         "i32",
                     ],
-                    "grid": [220, 1, 1],
+                    "grid": [markov_ctas, 1, 1],
                     "block": [256, 1, 1],
                     "args": [
                         {"param": 0},
@@ -2120,14 +2308,14 @@ def register_ops(
                         {"param": 5},
                         {"param": 6},
                         {"param": 12},
-                        _i32(220),
+                        _i32(markov_ctas),
                     ],
                 },
             ]
         },
     }
 
-    _rs_ops(ops)
+    _rs_ops(ops, markov_ctas=markov_ctas, sm103_s1=(sms >= 152))
     ops["dspark_markov_fold_fp8_argmax"] = {
         "params": [
             "in buffer<bf16>",
@@ -2165,7 +2353,7 @@ def register_ops(
                         "i32",
                         "i32",
                     ],
-                    "grid": [220, 1, 1],
+                    "grid": [markov_ctas, 1, 1],
                     "block": [256, 1, 1],
                     "args": [
                         {"param": 0},
@@ -2201,7 +2389,7 @@ def register_ops(
                         {"param": 6},
                         {"param": 7},
                         {"param": 13},
-                        _i32(220),
+                        _i32(markov_ctas),
                     ],
                 },
             ]
@@ -2304,20 +2492,67 @@ def register_ops(
         ],
         ["tokens", DSPARK_KV_HEADS, 1],
     )
-    _triton_op(
-        ops,
-        "dspark_rms_norm",
-        dsl["dspark_rms_norm"],
-        ["in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>"],
-        ["tokens", 1, 1],
-    )
-    _triton_op(
-        ops,
-        "dspark_add_rms_norm",
-        dsl["dspark_add_rms_norm"],
-        ["in buffer<bf16>", "inout buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>"],
-        ["tokens", 1, 1],
-    )
+    ops["dspark_rms_norm"] = {
+        "params": ["in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>"],
+        "impl": {
+            "launches": [
+                {
+                    "module": "spec_state_commit",
+                    "entry": "kern_dspark_rms_norm_pdl",
+                    "params": ["in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>"],
+                    "grid": ["tokens", 1, 1],
+                    "block": [256, 1, 1],
+                    "pdl": True,
+                    "args": [{"param": j} for j in range(4)],
+                }
+            ]
+        },
+    }
+    ops["dspark_add_rms_norm"] = {
+        "params": ["in buffer<bf16>", "inout buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>"],
+        "impl": {
+            "launches": [
+                {
+                    "module": "spec_state_commit",
+                    "entry": "kern_dspark_add_rms_norm_pdl",
+                    "params": ["in buffer<bf16>", "inout buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>"],
+                    "grid": ["tokens", 1, 1],
+                    "block": [256, 1, 1],
+                    "pdl": True,
+                    "args": [{"param": j} for j in range(4)],
+                }
+            ]
+        },
+    }
+    _markov_step_params = [
+        "in buffer<bf16>",
+        "in buffer<i64>",
+        "in buffer<bf16>",
+        "in buffer<bf16>",
+        "in buffer<f32>",
+        "out buffer<bf16>",
+        "out buffer<bf16>",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+    ]
+    ops["dspark_markov_step_fused"] = {
+        "params": _markov_step_params,
+        "impl": {
+            "launches": [
+                {
+                    "module": "spec_state_commit",
+                    "entry": "kern_markov_step_fused_pdl",
+                    "params": _markov_step_params,
+                    "grid": [64, "seqs", 1],
+                    "block": [128, 1, 1],
+                    "pdl": True,
+                    "args": [{"param": j} for j in range(len(_markov_step_params))],
+                }
+            ]
+        },
+    }
     for tag in ("prefill", "decode", "commit"):
         op_n = f"dspark_ctx_store_ring_{tag}"
         mod_n = op_n + (bsuf if tag == "commit" else "")
@@ -2410,13 +2645,19 @@ def register_ops(
         "i32",
     ]
     _ds_ring_comb_params = ["in buffer<f32>", "in buffer<f32>", "out buffer<bf16>", "i32"]
+    sms = sampling_target["sms"]
     _ring_launches = []
-    for s_cnt, when_cond in (
+    _ring_bands = (
+        (17, {"var": "seqs", "max": 2}),
+        (5, {"var": "seqs", "min": 3, "max": 4}),
+        (4, {"var": "seqs", "min": 5}),
+    ) if sms >= 136 else (
         (16, {"var": "seqs", "max": 1}),
         (8, {"var": "seqs", "min": 2, "max": 2}),
         (5, {"var": "seqs", "min": 3, "max": 4}),
         (4, {"var": "seqs", "min": 5}),
-    ):
+    )
+    for s_cnt, when_cond in _ring_bands:
         _ring_launches.append(
             {
                 "module": spec_round_mod,
@@ -2449,8 +2690,8 @@ def register_ops(
         "params": _ds_ring_params,
         "impl": {
             "scratch": {
-                "o_part": {"dtype": "f32", "shape": [16, "tokens", DSPARK_Q_HEADS, DSPARK_HEAD_DIM]},
-                "lse_part": {"dtype": "f32", "shape": [16, "tokens", DSPARK_Q_HEADS]},
+                "o_part": {"dtype": "f32", "shape": [_ring_bands[0][0], "tokens", DSPARK_Q_HEADS, DSPARK_HEAD_DIM]},
+                "lse_part": {"dtype": "f32", "shape": [_ring_bands[0][0], "tokens", DSPARK_Q_HEADS]},
             },
             "launches": _ring_launches,
         },
@@ -2510,19 +2751,42 @@ def register_ops(
         ]
         comb_params = ["in buffer<f32>", "in buffer<f32>", "out buffer<bf16>", "i32"]
         launches = []
-        for s_cnt, when_cond in (
-            (27, {"var": "seqs", "max": 1}),
-            (20, {"var": "seqs", "min": 2, "max": 2}),
-            (10, {"var": "seqs", "min": 3, "max": 4}),
-            (5, {"var": "seqs", "min": 5}),
-        ):
+        use_tcgen05_paged = (ARCH_DIR == "sm_103") and sms >= 152 and block == 16
+        paged_bands = (
+            (
+                (38, {"var": "seqs", "max": 1}),
+                (19, {"var": "seqs", "min": 2, "max": 2}),
+                (9, {"var": "seqs", "min": 3, "max": 4}),
+                (4, {"var": "seqs", "min": 5}),
+            )
+            if use_tcgen05_paged
+            else (
+                (57, {"var": "seqs", "max": 1}),
+                (28, {"var": "seqs", "min": 2, "max": 2}),
+                (14, {"var": "seqs", "min": 3, "max": 4}),
+                (7, {"var": "seqs", "min": 5}),
+            )
+            if sms >= 152
+            else (
+                (27, {"var": "seqs", "max": 1}),
+                (20, {"var": "seqs", "min": 2, "max": 2}),
+                (10, {"var": "seqs", "min": 3, "max": 4}),
+                (5, {"var": "seqs", "min": 5}),
+            )
+        )
+        for s_cnt, when_cond in paged_bands:
             launches.append(
                 {
                     "module": spec_round_mod,
-                    "entry": "kern_dspark_attn_paged_split_sm120",
+                    "entry": (
+                        "kern_dspark_attn_paged_split_q16_tcgen05"
+                        if use_tcgen05_paged
+                        else "kern_dspark_attn_paged_split_sm120"
+                    ),
                     "params": split_params,
                     "grid": [s_cnt, DSPARK_KV_HEADS, "seqs"],
-                    "block": [128, 1, 1],
+                    "block": [256, 1, 1] if use_tcgen05_paged else [128, 1, 1],
+                    **({"shared_mem": 81920} if use_tcgen05_paged else {}),
                     "args": [
                         p(0), p(1), p(2), p(3), p(4), p(5),
                         scr("o_part"), scr("lse_part"),
@@ -2549,8 +2813,8 @@ def register_ops(
             "params": ds_paged_params,
             "impl": {
                 "scratch": {
-                    "o_part": {"dtype": "f32", "shape": [27, "tokens", DSPARK_Q_HEADS, DSPARK_HEAD_DIM]},
-                    "lse_part": {"dtype": "f32", "shape": [27, "tokens", DSPARK_Q_HEADS]},
+                    "o_part": {"dtype": "f32", "shape": [paged_bands[0][0], "tokens", DSPARK_Q_HEADS, DSPARK_HEAD_DIM]},
+                    "lse_part": {"dtype": "f32", "shape": [paged_bands[0][0], "tokens", DSPARK_Q_HEADS]},
                 },
                 "launches": launches,
             },
@@ -2631,14 +2895,22 @@ def register_ops(
             out_mod_name=mod_d,
         )
 
-    _triton_op(
-        ops,
-        "dspark_skip_anchor",
-        dsl[f"dspark_skip_anchor{bsuf}"],
-        ["in buffer<bf16>", "out buffer<bf16>"],
-        [_mul("seqs", num_spec), ceil_div(DSPARK_HIDDEN, 1024), 1],
-        out_mod_name=f"dspark_skip_anchor{bsuf}",
-    )
+    ops["dspark_skip_anchor"] = {
+        "params": ["in buffer<bf16>", "out buffer<bf16>"],
+        "impl": {
+            "launches": [
+                {
+                    "module": "spec_state_commit",
+                    "entry": "kern_dspark_skip_anchor_pdl",
+                    "params": ["in buffer<bf16>", "out buffer<bf16>", "i32"],
+                    "grid": [_mul("seqs", num_spec), 1, 1],
+                    "block": [256, 1, 1],
+                    "pdl": True,
+                    "args": [{"param": 0}, {"param": 1}, _i32(block)],
+                }
+            ]
+        },
+    }
     _triton_op(
         ops,
         "dspark_markov_ctx_concat",
@@ -3150,7 +3422,7 @@ def emit_round_program(
             )
         calls += [
             _call(
-                "dspark_proj_fp8",
+                "dspark_qkv_fp8",
                 _b("d.x"),
                 _b(f"d.{p}qkv.fp8"),
                 _b(f"d.{p}qkv.scale"),
@@ -3379,48 +3651,29 @@ def emit_round_program(
             label="markov.ctx_proj",
         ),
         _call("dspark_markov_add_bias", _b("d.markov_ctx"), _b("d.rnn_bias"), label="markov.ctx_bias"),
-        _call(
-            "spec_zeros_bf16",
-            _b("d.markov_state"),
-            _expr(_mul("seqs", DSPARK_MARKOV_RANK)),
-            label="markov.zero_state",
-        ),
     ]
 
     for step in range(num_spec):
         prev_buf = _b("d.anchor") if step == 0 else _b("d.draft")
         prev_off = 0 if step == 0 else step - 1
         prev_stride = 1 if step == 0 else num_spec
+        st_in = _b("d.f_rnn") if step == 0 else (_b("d.markov_state") if (step % 2 == 0) else _b("d.markov_state_alt"))
+        st_out = _b("d.markov_state_alt") if (step % 2 == 0) else _b("d.markov_state")
         calls += [
             _call(
-                "dspark_markov_state_concat",
-                _b("d.markov_state"),
+                "dspark_markov_step_fused",
+                st_in,
                 prev_buf,
                 _b("d.markov_head.markov_w1.weight"),
-                _b("d.markov_in"),
+                _b("d.w_state"),
+                _b("d.markov_ctx"),
+                st_out,
+                _b("d.markov_latent"),
                 _i32(prev_off),
                 _i32(prev_stride),
-                label=f"markov.s{step}.state_concat",
-            ),
-            _call(
-                "dspark_markov_state_proj_f32",
-                _b("d.markov_in"),
-                _b("d.w_state"),
-                _b("d.markov_state_part"),
-                _var("seqs"),
-                _i32(3 * DSPARK_MARKOV_RANK),
-                _i32(2 * DSPARK_MARKOV_RANK),
-                label=f"markov.s{step}.state_proj",
-            ),
-            _call(
-                "dspark_markov_gate_add",
-                _b("d.markov_ctx"),
-                _b("d.markov_state_part"),
-                _b("d.markov_state"),
-                _b("d.markov_state"),
-                _b("d.markov_latent"),
                 _i32(step),
-                label=f"markov.s{step}.gate",
+                _i32(num_spec),
+                label=f"markov.s{step}.step",
             ),
             _call(
                 "dspark_markov_fold_fp8_rs_sample",

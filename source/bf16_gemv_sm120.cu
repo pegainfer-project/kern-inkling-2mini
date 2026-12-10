@@ -785,3 +785,336 @@ extern "C" __global__ __launch_bounds__(256, 3) void kern_bf16_gemm_pair_m64_sm1
   const bool s1 = (blockIdx.y != 0);
   run_v8_mma_pdl<4, false, 1>(s1 ? A1 : A0, s1 ? W1 : W0, s1 ? C1 : C0, M, N, K);
 }
+
+// ---------------------------------------------------------------------------
+// GB300 (152-SM) wave-matched 1-wave PDL BF16 attention projection kernels:
+//   - All-in-flight zero-loop (o_proj K=3072: WARPS_K=16, STEPS=3 -> 288 CTAs = 1 wave;
+//     kv_pair K=2304: WARPS_K=12, STEPS=3 -> 256 CTAs = 1 wave): 100% of W issued BEFORE pdl_wait.
+//   - NR=2 (BN=16) X-reusing 1-wave (qrgs N=6552: WARPS_K=9 -> 410 CTAs <= 456 = 1 wave;
+//     qrgskv N=8600: WARPS_K=6 -> 538 CTAs <= 608 = 1 wave).
+// ---------------------------------------------------------------------------
+namespace {
+
+template <int WARPS_K, int STEPS, bool M_LE_8>
+__device__ __forceinline__ void run_all_in_flight_pdl(
+    const bf16* __restrict__ A,
+    const bf16* __restrict__ W,
+    bf16* __restrict__ C,
+    int M, int N, int K) {
+  constexpr int K_STEP = 64 * WARPS_K;
+  constexpr int M_CAP = M_LE_8 ? 8 : 16;
+  if (M <= 0 || N <= 0 || K <= 0) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+  if (!is_v8_aligned(A, W, K) || M > M_CAP || K > STEPS * K_STEP) {
+    fallback_gemm_bf16(A, W, C, M, N, K);
+    return;
+  }
+  const int num_tiles = (N + 7) >> 3;
+  if (blockIdx.x >= num_tiles) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int k0 = warp * 64;
+  const bf16* x0_row = A + static_cast<int64_t>(g) * K + t * 16;
+  const bf16* x1_row = A + static_cast<int64_t>(g + 8) * K + t * 16;
+  const bool x0_ok = (g < M);
+  const bool x1_ok = (!M_LE_8) && (g + 8 < M);
+
+  __shared__ float4 s_red[WARPS_K - 1][32];
+
+  for (int tile = blockIdx.x; tile < num_tiles; tile += gridDim.x) {
+    const int n_base = tile * 8;
+    const int n_row = n_base + g;
+    const bool w_ok = (n_row < N);
+    const bf16* w_base = W + static_cast<int64_t>(n_row) * K + t * 16;
+
+    // Issue 100% of weight loads BEFORE pdl_wait!
+    u32x8 wv[STEPS];
+#pragma unroll
+    for (int st = 0; st < STEPS; ++st) {
+      const int k = k0 + st * K_STEP;
+      wv[st] = (w_ok && k < K) ? ld_w_v8(w_base + k) : u32x8{};
+    }
+
+    if (tile == blockIdx.x) {
+      pdl_wait();
+    }
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int st = 0; st < STEPS; ++st) {
+      const int k = k0 + st * K_STEP;
+      u32x8 x0 = (x0_ok && k < K) ? ld_x_v8(x0_row + k) : u32x8{};
+      u32x8 x1 = (x1_ok && k < K) ? ld_x_v8(x1_row + k) : u32x8{};
+      mma_v8_step(acc, x0, x1, wv[st]);
+    }
+
+    if (warp > 0) {
+      s_red[warp - 1][lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    }
+    __syncthreads();
+
+    if (tile + gridDim.x >= num_tiles) {
+      pdl_launch_dependents();
+    }
+
+    if (warp == 0) {
+#pragma unroll
+      for (int w = 0; w < WARPS_K - 1; ++w) {
+        float4 v = s_red[w][lane];
+        acc[0] += v.x;
+        acc[1] += v.y;
+        acc[2] += v.z;
+        acc[3] += v.w;
+      }
+      const int col0 = n_base + 2 * t;
+      const bool c1_ok = (col0 + 1 < N);
+      const bool c_align4 = ((N & 1) == 0) && ((reinterpret_cast<uintptr_t>(C) & 3u) == 0u);
+      if (col0 < N) {
+        if (x0_ok) {
+          if (c1_ok && c_align4) {
+            *reinterpret_cast<__nv_bfloat162*>(C + static_cast<int64_t>(g) * N + col0) =
+                __floats2bfloat162_rn(acc[0], acc[1]);
+          } else {
+            C[static_cast<int64_t>(g) * N + col0] = __float2bfloat16_rn(acc[0]);
+            if (c1_ok) C[static_cast<int64_t>(g) * N + col0 + 1] = __float2bfloat16_rn(acc[1]);
+          }
+        }
+        if constexpr (!M_LE_8) {
+          if (x1_ok) {
+            if (c1_ok && c_align4) {
+              *reinterpret_cast<__nv_bfloat162*>(C + static_cast<int64_t>(g + 8) * N + col0) =
+                  __floats2bfloat162_rn(acc[2], acc[3]);
+            } else {
+              C[static_cast<int64_t>(g + 8) * N + col0] = __float2bfloat16_rn(acc[2]);
+              if (c1_ok) C[static_cast<int64_t>(g + 8) * N + col0 + 1] = __float2bfloat16_rn(acc[3]);
+            }
+          }
+        }
+      }
+    }
+    if (tile + gridDim.x < num_tiles) {
+      __syncthreads();
+    }
+  }
+}
+
+template <int WARPS_K, bool M_LE_8>
+__device__ __forceinline__ void run_nr2_1pipe_pdl(
+    const bf16* __restrict__ A,
+    const bf16* __restrict__ W,
+    bf16* __restrict__ C,
+    int M, int N, int K) {
+  constexpr int K_STEP = 64 * WARPS_K;
+  constexpr int M_CAP = M_LE_8 ? 8 : 16;
+  if (M <= 0 || N <= 0 || K <= 0) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+  if (!is_v8_aligned(A, W, K) || M > M_CAP) {
+    fallback_gemm_bf16(A, W, C, M, N, K);
+    return;
+  }
+  const int num_tiles = (N + 15) >> 4;
+  if (blockIdx.x >= num_tiles) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int k0 = warp * 64;
+  const bf16* x0_row = A + static_cast<int64_t>(g) * K + t * 16;
+  const bf16* x1_row = A + static_cast<int64_t>(g + 8) * K + t * 16;
+  const bool x0_ok = (g < M);
+  const bool x1_ok = (!M_LE_8) && (g + 8 < M);
+  const int64_t row8_stride = static_cast<int64_t>(8) * K;
+
+  __shared__ float4 s_red[WARPS_K - 1][2][32];
+
+  for (int tile = blockIdx.x; tile < num_tiles; tile += gridDim.x) {
+    const int n_base = tile * 16;
+    const int nr0 = n_base + g;
+    const bool w0_ok = (nr0 < N);
+    const bool w1_ok = (nr0 + 8 < N);
+    const bf16* w0_base = W + static_cast<int64_t>(nr0) * K + t * 16;
+
+    u32x8 w0_cur = (w0_ok && k0 < K) ? ld_w_v8(w0_base + k0) : u32x8{};
+    u32x8 w1_cur = (w1_ok && k0 < K) ? ld_w_v8(w0_base + row8_stride + k0) : u32x8{};
+
+    if (tile == blockIdx.x) {
+      pdl_wait();
+    }
+
+    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    if constexpr (M_LE_8) {
+      for (int k = k0; k < K; k += K_STEP) {
+        const int kn = k + K_STEP;
+        u32x8 w0_nxt = (w0_ok && kn < K) ? ld_w_v8(w0_base + kn) : u32x8{};
+        u32x8 w1_nxt = (w1_ok && kn < K) ? ld_w_v8(w0_base + row8_stride + kn) : u32x8{};
+        u32x8 x0 = x0_ok ? ld_x_v8(x0_row + k) : u32x8{};
+        u32x8 x1 = {};
+        mma_v8_step(acc0, x0, x1, w0_cur);
+        mma_v8_step(acc1, x0, x1, w1_cur);
+        w0_cur = w0_nxt;
+        w1_cur = w1_nxt;
+      }
+    } else {
+#pragma unroll 1
+      for (int k = k0; k < K; k += K_STEP) {
+        const int kn = k + K_STEP;
+        u32x8 x0 = x0_ok ? ld_x_v8(x0_row + k) : u32x8{};
+        u32x8 x1 = x1_ok ? ld_x_v8(x1_row + k) : u32x8{};
+        mma_v8_step(acc0, x0, x1, w0_cur);
+        w0_cur = (w0_ok && kn < K) ? ld_w_v8(w0_base + kn) : u32x8{};
+        mma_v8_step(acc1, x0, x1, w1_cur);
+        w1_cur = (w1_ok && kn < K) ? ld_w_v8(w0_base + row8_stride + kn) : u32x8{};
+      }
+    }
+
+    if (warp > 0) {
+      s_red[warp - 1][0][lane] = make_float4(acc0[0], acc0[1], acc0[2], acc0[3]);
+      s_red[warp - 1][1][lane] = make_float4(acc1[0], acc1[1], acc1[2], acc1[3]);
+    }
+    __syncthreads();
+
+    if (tile + gridDim.x >= num_tiles) {
+      pdl_launch_dependents();
+    }
+
+    if (warp == 0) {
+#pragma unroll
+      for (int w = 0; w < WARPS_K - 1; ++w) {
+        float4 v0 = s_red[w][0][lane];
+        float4 v1 = s_red[w][1][lane];
+        acc0[0] += v0.x; acc0[1] += v0.y; acc0[2] += v0.z; acc0[3] += v0.w;
+        acc1[0] += v1.x; acc1[1] += v1.y; acc1[2] += v1.z; acc1[3] += v1.w;
+      }
+      const bool c_align4 = ((N & 1) == 0) && ((reinterpret_cast<uintptr_t>(C) & 3u) == 0u);
+      auto store_pair = [&](int col0, const float (&a)[4]) {
+        if (col0 >= N) return;
+        const bool c1_ok = (col0 + 1 < N);
+        if (x0_ok) {
+          if (c1_ok && c_align4) {
+            *reinterpret_cast<__nv_bfloat162*>(C + static_cast<int64_t>(g) * N + col0) =
+                __floats2bfloat162_rn(a[0], a[1]);
+          } else {
+            C[static_cast<int64_t>(g) * N + col0] = __float2bfloat16_rn(a[0]);
+            if (c1_ok) C[static_cast<int64_t>(g) * N + col0 + 1] = __float2bfloat16_rn(a[1]);
+          }
+        }
+        if constexpr (!M_LE_8) {
+          if (x1_ok) {
+            if (c1_ok && c_align4) {
+              *reinterpret_cast<__nv_bfloat162*>(C + static_cast<int64_t>(g + 8) * N + col0) =
+                  __floats2bfloat162_rn(a[2], a[3]);
+            } else {
+              C[static_cast<int64_t>(g + 8) * N + col0] = __float2bfloat16_rn(a[2]);
+              if (c1_ok) C[static_cast<int64_t>(g + 8) * N + col0 + 1] = __float2bfloat16_rn(a[3]);
+            }
+          }
+        }
+      };
+      store_pair(n_base + 2 * t, acc0);
+      store_pair(n_base + 8 + 2 * t, acc1);
+    }
+    if (tile + gridDim.x < num_tiles) {
+      __syncthreads();
+    }
+  }
+}
+
+}  // namespace
+
+// o_proj (N=2304, K=3072): Grid [288, 1, 1], Block [512, 1, 1] (WARPS_K=16, STEPS=3, 1 wave)
+extern "C" __global__ __launch_bounds__(512, 2) void kern_bf16_oproj_m8_sm103(
+    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* __restrict__ W,
+    __nv_bfloat16* __restrict__ C,
+    int M, int N, int K) {
+  run_all_in_flight_pdl<16, 3, true>(A, W, C, M, N, K);
+}
+
+extern "C" __global__ __launch_bounds__(512, 2) void kern_bf16_oproj_m16_sm103(
+    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* __restrict__ W,
+    __nv_bfloat16* __restrict__ C,
+    int M, int N, int K) {
+  run_all_in_flight_pdl<16, 3, false>(A, W, C, M, N, K);
+}
+
+// kv_pair (2x N=1024, K=2304): Grid [128, 2, 1], Block [384, 1, 1] (WARPS_K=12, STEPS=3, 1 wave)
+extern "C" __global__ __launch_bounds__(384, 2) void kern_bf16_gemm_pair_m8_sm103(
+    const __nv_bfloat16* __restrict__ A0,
+    const __nv_bfloat16* __restrict__ W0,
+    __nv_bfloat16* __restrict__ C0,
+    const __nv_bfloat16* __restrict__ A1,
+    const __nv_bfloat16* __restrict__ W1,
+    __nv_bfloat16* __restrict__ C1,
+    int M, int N, int K) {
+  const bool s1 = (blockIdx.y != 0);
+  run_all_in_flight_pdl<12, 3, true>(s1 ? A1 : A0, s1 ? W1 : W0, s1 ? C1 : C0, M, N, K);
+}
+
+extern "C" __global__ __launch_bounds__(384, 2) void kern_bf16_gemm_pair_m16_sm103(
+    const __nv_bfloat16* __restrict__ A0,
+    const __nv_bfloat16* __restrict__ W0,
+    __nv_bfloat16* __restrict__ C0,
+    const __nv_bfloat16* __restrict__ A1,
+    const __nv_bfloat16* __restrict__ W1,
+    __nv_bfloat16* __restrict__ C1,
+    int M, int N, int K) {
+  const bool s1 = (blockIdx.y != 0);
+  run_all_in_flight_pdl<12, 3, false>(s1 ? A1 : A0, s1 ? W1 : W0, s1 ? C1 : C0, M, N, K);
+}
+
+// qrgs (N=6552, K=2304): Grid [410, 1, 1], Block [288, 1, 1] (WARPS_K=9, NR=2, 1 wave <= 456)
+extern "C" __global__ __launch_bounds__(288, 3) void kern_bf16_qrgs_m8_sm103(
+    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* __restrict__ W,
+    __nv_bfloat16* __restrict__ C,
+    int M, int N, int K) {
+  run_nr2_1pipe_pdl<9, true>(A, W, C, M, N, K);
+}
+
+extern "C" __global__ __launch_bounds__(288, 3) void kern_bf16_qrgs_m16_sm103(
+    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* __restrict__ W,
+    __nv_bfloat16* __restrict__ C,
+    int M, int N, int K) {
+  run_nr2_1pipe_pdl<9, false>(A, W, C, M, N, K);
+}
+
+// qrgskv (N=8600, K=2304): Grid [538, 1, 1], Block [192, 1, 1] (WARPS_K=6, NR=2, 1 wave <= 608)
+extern "C" __global__ __launch_bounds__(192, 4) void kern_bf16_qrgskv_m8_sm103(
+    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* __restrict__ W,
+    __nv_bfloat16* __restrict__ C,
+    int M, int N, int K) {
+  run_nr2_1pipe_pdl<6, true>(A, W, C, M, N, K);
+}
+
+extern "C" __global__ __launch_bounds__(192, 4) void kern_bf16_qrgskv_m16_sm103(
+    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* __restrict__ W,
+    __nv_bfloat16* __restrict__ C,
+    int M, int N, int K) {
+  run_nr2_1pipe_pdl<6, false>(A, W, C, M, N, K);
+}
